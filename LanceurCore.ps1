@@ -31,9 +31,33 @@ if (-not (Test-Path $aliasFile)) {
 # Journal : la barre definit Write-Journal ; la fenetre seule n'en a pas
 function Write-JournalSiDispo([string]$m) { if (Get-Command Write-Journal -ErrorAction SilentlyContinue) { Write-Journal $m } }
 
+# Les parties en C# sont compilees une fois dans %APPDATA%\Lanceur\cache puis reutilisees (compiler prend des secondes
+# juste apres l'ouverture de session). Un code modifie donne une nouvelle DLL, nommee d'apres son contenu.
+# (La barre definit la meme fonction avant de charger ce fichier : celle-ci ne sert qu'a la fenetre seule.)
+if (-not (Get-Command Import-CSharp -ErrorAction SilentlyContinue)) {
+    function Import-CSharp([string]$nom, [string]$code, [string[]]$refs = @()) {
+        $cache = Join-Path $env:APPDATA 'Lanceur\cache'
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $h = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($code + '|' + ($refs -join ',')))[0..5] | ForEach-Object { '{0:x2}' -f $_ })
+        $dll = Join-Path $cache "$nom-$h.dll"
+        if (-not (Test-Path -LiteralPath $dll)) {
+            try {
+                New-Item -ItemType Directory -Force $cache | Out-Null
+                Get-ChildItem -LiteralPath $cache -Filter "$nom-*.dll" | Remove-Item -Force -ErrorAction SilentlyContinue   # anciennes versions
+                $p = @{ TypeDefinition = $code; OutputAssembly = $dll; OutputType = 'Library' }; if ($refs) { $p.ReferencedAssemblies = $refs }
+                Add-Type @p
+            } catch {   # cache impossible (disque, droits) : compile en memoire comme avant
+                $p = @{ TypeDefinition = $code }; if ($refs) { $p.ReferencedAssemblies = $refs }
+                Add-Type @p; return
+            }
+        }
+        [void][Reflection.Assembly]::LoadFrom($dll)
+    }
+}
+
 # Recherche en C# : instantanee meme avec des centaines d'applis
 if (-not ('LanceurSearch' -as [type])) {
-Add-Type -TypeDefinition @'
+Import-CSharp 'LanceurSearch' @'
 using System; using System.Text; using System.Globalization; using System.Collections.Generic;
 public static class LanceurSearch {
     public static string Key(string s) {
@@ -244,7 +268,7 @@ function Get-JeuxStamp {
 # Disques du PC et cles USB : "Windows (C:)", "Disque local (D:)", "Disque externe (E:)".
 # "disque", "lecteur" ou "drive" les liste tous ; "ext", "externe" ou "usb" seulement les externes branches.
 if (-not ('LanceurDisques' -as [type])) {
-    Add-Type -TypeDefinition @'
+    Import-CSharp 'LanceurDisques' @'
 using System; using System.Runtime.InteropServices;
 public static class LanceurDisques {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -407,7 +431,7 @@ function Import-Apps {
     # Un raccourci qui porte le nom d'une appli la remplace (ex. "Google Calendar.lnk" qui ouvre directement Tasks) :
     # il s'affiche comme l'appli et en reprend le nombre de lancements
     $propres = @{}; foreach ($r in $racc) { $propres[(ConvertTo-Key $r.Name)] = $r }
-    $list = @(Get-StartApps | Where-Object { $_.Name -and $_.AppID } | Sort-Object Name -Unique | ForEach-Object {
+    $entrees = @(Get-StartApps | Where-Object { $_.Name -and $_.AppID } | Sort-Object Name -Unique | ForEach-Object {
         $mien = $propres[(ConvertTo-Key $_.Name)]
         if ($mien) {
             $mien.Type = 'Appli'; $mien.Key = ConvertTo-Key $mien.Name
@@ -423,10 +447,10 @@ function Import-Apps {
             $e
         } else { New-Entree $_.Name $_.AppID 'Appli' }
     })
-    $list += $racc
-    $pris = @{}; foreach ($a in $list) { $pris[(ConvertTo-Key $a.Name)] = $true }
+    $entrees += $racc
+    $pris = @{}; foreach ($a in $entrees) { $pris[(ConvertTo-Key $a.Name)] = $true }
     # Actions integrees (Arreter, Redemarrer, Veille, Vider la corbeille...)
-    $list += @(Get-ActionEntrees)
+    $entrees += @(Get-ActionEntrees)
     # Elements (Options d'indexation, Options d'alimentation...) et taches ("Change how your mouse works"...)
     # du Panneau de configuration, comme la recherche Windows. Ouverts via leur element shell (thread STA requis : c'est le cas).
     try {
@@ -438,7 +462,7 @@ function Import-Apps {
                 if (-not $it.Name -or $pris[$k]) { continue }   # pas de doublon avec une appli du menu Demarrer
                 $pris[$k] = $true
                 $icon = if ($src[1] -eq 'Panneau de config.') { $it.Path } else { $iconePanneau }
-                $list += New-Entree $it.Name $it.Path $src[1] $null $icon $it
+                $entrees += New-Entree $it.Name $it.Path $src[1] $null $icon $it
             }
         }
     } catch { Write-JournalSiDispo "Panneau de configuration illisible : $($_.Exception.Message)" }
@@ -447,20 +471,20 @@ function Import-Apps {
         $k = ConvertTo-Key $nom
         if ($pris[$k]) {
             # Deja present (ex. "Sound" du Panneau de configuration) : il recoit les mots francais
-            if ($fr) { foreach ($x in $list) { if ($x.Key -eq $k) { $x.Key = ConvertTo-Key "$nom $fr"; break } } }
+            if ($fr) { foreach ($x in $entrees) { if ($x.Key -eq $k) { $x.Key = ConvertTo-Key "$nom $fr"; break } } }
             continue
         }
         $e = New-Entree $nom "ms-settings:$($p.Value)" 'Parametres' "ms-settings:$($p.Value)" $iconeParametres
         if ($fr) { $e.Key = ConvertTo-Key "$nom $fr" }   # "son" trouve aussi "Sound"
-        $list += $e
+        $entrees += $e
     }
     # Jeux Steam et GOG installes (cherches seulement apres "steam " / "gog ")
-    try { $list += @(Get-JeuxEntrees); $script:jeuxStamp = Get-JeuxStamp }
+    try { $entrees += @(Get-JeuxEntrees); $script:jeuxStamp = Get-JeuxStamp }
     catch { Write-JournalSiDispo "Jeux non charges : $($_.Exception.Message)" }
     # Disques du PC et cles USB
-    try { $list += @(Get-DisqueEntrees) } catch { Write-JournalSiDispo "Disques non charges : $($_.Exception.Message)" }
+    try { $entrees += @(Get-DisqueEntrees) } catch { Write-JournalSiDispo "Disques non charges : $($_.Exception.Message)" }
     $script:disqueStamp = Get-DisqueStamp
-    $script:baseApps = $list   # liste sans les alias : Update-Aliases la reprend en quelques ms
+    $script:baseApps = $entrees   # liste sans les alias : Update-Aliases la reprend en quelques ms
     $script:appsLoadedAt = Get-Date
     $script:raccourcisStamp = Get-RaccourcisStamp
     $script:menuStamp = Get-MenuDemarrerStamp
@@ -491,14 +515,14 @@ function Save-AliasPairs($pairs) {
 }
 
 # Entree vers laquelle pointe une cible : nom exact d'une appli, debut de nom, sinon $null (chemin, URL, commande)
-function Resolve-Cible([string]$cible, $list = $script:baseApps, $parNom = $script:parNom) {
+function Resolve-Cible([string]$cible, $entrees = $script:baseApps, $parNom = $script:parNom) {
     $cible = $cible.Trim(); if (-not $cible) { return $null }
     if ($parNom -and $parNom.ContainsKey($cible)) { return $parNom[$cible] }
     if ($cible -match '[\\/:.]') { return $null }
     $best = $null
     $kc = ConvertTo-Key $cible   # debut de nom : applis, raccourcis, pages Parametres, jeux, actions (pas les commandes)
     $kcs = $kc.Replace(' ', '')   # "One Drive" et "OneDrive" : meme debut, espaces ignores
-    foreach ($a in $list) {
+    foreach ($a in $entrees) {
         if ($a.Type -eq 'Commande') { continue }
         $ok = $a.Key.StartsWith($kc, [StringComparison]::Ordinal) -or $a.Key.Replace(' ', '').StartsWith($kcs, [StringComparison]::Ordinal)
         if ($ok -and (-not $best -or $a.Name.Length -lt $best.Name.Length)) { $best = $a }
@@ -530,9 +554,9 @@ function Get-NomSite([string]$cible) {
 
 # Applique alias.txt a la liste des applis deja chargee (sans relire le menu Demarrer ni le Panneau de configuration)
 function Update-Aliases {
-    $list = New-Object Collections.ArrayList
+    $entrees = New-Object Collections.ArrayList
     $parNom = @{}
-    foreach ($a in $script:baseApps) { $a.Aliases = @(); [void]$list.Add($a); if (-not $parNom.ContainsKey($a.Name)) { $parNom[$a.Name] = $a } }
+    foreach ($a in $script:baseApps) { $a.Aliases = @(); [void]$entrees.Add($a); if (-not $parNom.ContainsKey($a.Name)) { $parNom[$a.Name] = $a } }
     $script:parNom = $parNom
     foreach ($p in (Get-AliasPairs)) {
         $app = Resolve-Cible $p.Cible $script:baseApps $parNom
@@ -542,19 +566,19 @@ function Update-Aliases {
                 # Un site s'affiche sous son nom ("YouTube"), pas sous son adresse ni le chemin du navigateur
                 $nom = Get-NomSite $p.Cible; if (-not $nom) { $nom = $p.Cible }
                 $app = New-Entree $nom $p.Cible $(if ($nom -ne $p.Cible) { 'Site' } else { 'Commande' }) $p.Cible
-                [void]$list.Add($app); $parNom[$p.Cible] = $app
+                [void]$entrees.Add($app); $parNom[$p.Cible] = $app
             }
         }
         $app.Aliases += (ConvertTo-Key $p.Alias)
     }
     # Tableaux pour la recherche C# (boucles simples : ~10x plus rapide que des pipelines sur 600 entrees)
-    $n = $list.Count
+    $n = $entrees.Count
     $keys = New-Object string[] $n; $al = New-Object string[] $n; $hits = New-Object int[] $n; $bonus = New-Object int[] $n; $grp = New-Object string[] $n
     for ($i = 0; $i -lt $n; $i++) {
-        $a = $list[$i]; $a.Idx = $i
+        $a = $entrees[$i]; $a.Idx = $i
         $keys[$i] = $a.Key; $al[$i] = $a.Aliases -join '|'; $hits[$i] = [int]$script:hist[$a.Id]; $bonus[$i] = [int]$typeBonus[$a.Type]; $grp[$i] = [string]$groupesJeux[$a.Type]
     }
-    $script:apps = $list; $script:keys = $keys; $script:aliasArr = $al; $script:hits = $hits; $script:bonus = $bonus; $script:groups = $grp
+    $script:apps = $entrees; $script:keys = $keys; $script:aliasArr = $al; $script:hits = $hits; $script:bonus = $bonus; $script:groups = $grp
     $script:aliasStamp = (Get-Item $aliasFile).LastWriteTime
 }
 
@@ -912,7 +936,7 @@ function Show-AliasManager([string]$preset) {
 # Texte d'aide grise (EM_SETCUEBANNER), barre de titre sombre et coins arrondis, barres de defilement sombres,
 # reactivation d'une fenetre, et proprietaire "bureau" (la fenetre des alias ne bloque pas la barre)
 if (-not ('LanceurCue' -as [type])) {
-    Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @'
+    Import-CSharp 'LanceurCue' -refs 'System.Windows.Forms' -code @'
 using System; using System.Runtime.InteropServices; using System.Windows.Forms;
 public static class LanceurCue {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, string l);
@@ -934,4 +958,5 @@ public class LanceurBureau : IWin32Window {
 '@
 }
 
-Import-Apps
+# La barre ($importDiffere) charge la liste une fois affichee, pour apparaitre plus vite ; la fenetre seule la charge tout de suite
+if ($importDiffere) { $script:baseApps = @(); Update-Aliases } else { Import-Apps }

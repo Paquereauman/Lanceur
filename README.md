@@ -130,7 +130,12 @@ On the left, the Start button is hidden (the bar takes its place) and comes back
 | `raccourcis/` | your own shortcuts and files, searchable by file name (not versioned) |
 | `alias.txt` | your aliases, created on first run (not versioned) |
 
-Usage history and the log live in `%APPDATA%\Lanceur`.
+Usage history, the log, the site icons (`favicons\`) and the compiled C# parts (`cache\`, rebuilt by themselves
+when the code changes) live in `%APPDATA%\Lanceur`.
+
+**Fast startup**: the C# parts are compiled once and cached, the bar is shown before the app list loads, and the
+list loads right after (under a second). The bar is on screen about 1.2 s after the task starts. The log records
+when it was on screen and when the list was ready.
 
 ## How it works (for the curious)
 

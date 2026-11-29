@@ -21,8 +21,31 @@ if (Test-Path $stopFlag) {
     Remove-Item $stopFlag -Force -ErrorAction SilentlyContinue
 }
 
+$chronoDemarrage = [Diagnostics.Stopwatch]::StartNew()   # temps de demarrage notes dans le journal
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing, System -TypeDefinition @'
+
+# Les parties en C# sont compilees une fois dans %APPDATA%\Lanceur\cache puis reutilisees (compiler prend des secondes
+# juste apres l'ouverture de session). Un code modifie donne une nouvelle DLL, nommee d'apres son contenu.
+function Import-CSharp([string]$nom, [string]$code, [string[]]$refs = @()) {
+    $cache = Join-Path $env:APPDATA 'Lanceur\cache'
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $h = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($code + '|' + ($refs -join ',')))[0..5] | ForEach-Object { '{0:x2}' -f $_ })
+    $dll = Join-Path $cache "$nom-$h.dll"
+    if (-not (Test-Path -LiteralPath $dll)) {
+        try {
+            New-Item -ItemType Directory -Force $cache | Out-Null
+            Get-ChildItem -LiteralPath $cache -Filter "$nom-*.dll" | Remove-Item -Force -ErrorAction SilentlyContinue   # anciennes versions
+            $p = @{ TypeDefinition = $code; OutputAssembly = $dll; OutputType = 'Library' }; if ($refs) { $p.ReferencedAssemblies = $refs }
+            Add-Type @p
+        } catch {   # cache impossible (disque, droits) : compile en memoire comme avant
+            $p = @{ TypeDefinition = $code }; if ($refs) { $p.ReferencedAssemblies = $refs }
+            Add-Type @p; return
+        }
+    }
+    [void][Reflection.Assembly]::LoadFrom($dll)
+}
+
+Import-CSharp 'LanceurBarre' -refs 'System.Windows.Forms', 'System.Drawing', 'System' -code @'
 using System;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -330,6 +353,7 @@ Write-Journal "Demarrage (PID $PID)"
 [Windows.Forms.Application]::SetUnhandledExceptionMode('CatchException')
 [Windows.Forms.Application]::add_ThreadException({ param($s, $e) Write-Journal "Erreur : $($e.Exception.Message)" })
 
+$importDiffere = $true   # la liste des applis se charge une fois la barre a l'ecran (voir la fin du fichier)
 . (Join-Path $PSScriptRoot 'LanceurCore.ps1')
 
 $g = [Drawing.Graphics]::FromHwnd([IntPtr]::Zero); $scale = $g.DpiX / 96; $g.Dispose()
@@ -626,7 +650,7 @@ function Update-Layout {
     $box.Top = [int](($h - $box.Height) / 2)
 }
 
-$bar.Add_Load({ Update-Layout; [LanceurNative]::AttachToTaskbar($bar.Handle); [LanceurNative]::Placeholder($box.Handle, 'Rechercher...'); Start-PrechargementIcones })
+$bar.Add_Load({ Update-Layout; [LanceurNative]::AttachToTaskbar($bar.Handle); [LanceurNative]::Placeholder($box.Handle, 'Rechercher...') })
 
 # ---- Le menu de suggestions (au-dessus ou au-dessous de la barre) ----
 $pop = New-Object LanceurPopup
@@ -874,6 +898,21 @@ foreach ($m in @($menu, $itemMenu)) { $m.Renderer = $menuSombre; $m.Font = New-O
 $bar.ContextMenuStrip = $menu
 $box.ContextMenuStrip = $menu
 $pic.ContextMenuStrip = $menu
+
+# ---- Demarrage : a l'ecran d'abord, la liste des applis juste apres ----
+# Apres l'ouverture de session, la barre prend sa place le plus tot possible ; la liste des applis, la partie la plus lente,
+# se charge des que la boucle de messages tourne (taper avant ne trouve juste rien pendant moins d'une seconde).
+$bar.Show(); [Windows.Forms.Application]::DoEvents()
+Write-Journal ("A l'ecran {0} ms apres le lancement" -f $chronoDemarrage.ElapsedMilliseconds)
+$premierChargement = New-Object Windows.Forms.Timer
+$premierChargement.Interval = 1
+$premierChargement.Add_Tick({
+    $premierChargement.Stop()
+    Import-Apps
+    Start-PrechargementIcones
+    Write-Journal ("Prete : liste des applis chargee {0} ms apres le lancement" -f $chronoDemarrage.ElapsedMilliseconds)
+})
+$premierChargement.Start()
 
 try { [Windows.Forms.Application]::Run($bar) }
 catch { Write-Journal "Arret sur erreur : $($_.Exception.Message)" }
