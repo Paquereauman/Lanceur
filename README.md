@@ -32,10 +32,16 @@ PowerShell 5.1 that ships with Windows. The interface is in French.
 - **Web apps sorted by browser**: sites installed as apps from Brave, Chrome, Edge… are tagged with their
   browser, and typing `brave` lists your Brave apps.
 - **Built-in actions**: *Arrêter le PC* (or *Éteindre*, *Shut down*), *Redémarrer*, *Se déconnecter*, *Veille*,
-  *Verrouiller* and *Vider la corbeille*. The ones that close your apps or delete files ask first, with **Yes** as the
-  default: `arr`, Enter, Enter.
+  *Verrouiller* and *Vider la corbeille*. Shutting down, restarting, signing out and sleep ask first with **No** as the
+  default (Enter alone never turns the PC off); the Recycle Bin asks with **Yes** as the default (`corb`, Enter, Enter).
+- **Drives**: `disque` (or `lecteur`, `drive`) lists every drive, `ext` (or `externe`, `usb`) only the external ones plugged in.
+- **Open location**: right-click a suggestion → *Ouvrir l'emplacement* opens Explorer on the app's program (Store apps
+  included), a game's exe, a shortcut's target or a drive.
+- A capital inside a name starts a word: `drive` finds OneDrive, `shell` finds PowerShell.
+- Enter on a typo does nothing (no more error message).
 - **Games, on demand**: installed Steam and GOG games stay out of the normal results. Type `steam ` first:
-  `steam age` suggests Age of Empires, and `steam ` alone lists every installed game (the list scrolls). Same with `gog `.
+  `steam age` (or just `s age`) suggests Age of Empires, and `steam ` alone lists every installed game (the list scrolls).
+  Same with `gog `. Apps installed by an MSI installer show their real icon.
   Give a game an alias to launch it directly. Installed or uninstalled games show up the next time you click the bar.
 - A shortcut in `raccourcis` named like an installed app **replaces** it in the search (e.g. a `Google Calendar.lnk`
   that opens Calendar straight on Tasks). Keep the icons your shortcuts use in `raccourcis\.icons` (ignored by the search).

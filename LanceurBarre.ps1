@@ -227,6 +227,29 @@ public static class LanceurIcon {
         } catch { return null; }
         finally { if (hb != IntPtr.Zero) DeleteObject(hb); }
     }
+    // Raccourcis du menu Demarrer crees par un installeur MSI dont l'icone est un .ico range dans C:\Windows\Installer :
+    // Windows leur donne l'icone generique d'image, la barre lit donc le .ico elle-meme.
+    // Nom du raccourci -> chemin du .ico (trouve dans les octets du .lnk, en UTF-16, a n'importe quel decalage).
+    static readonly System.Text.RegularExpressions.Regex icoMsi = new System.Text.RegularExpressions.Regex(
+        @"\\Installer\\(\{[0-9A-F-]+\}\\[^\x00\\/:*?""<>|]+\.ico)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    public static System.Collections.Generic.Dictionary<string, string> IconesMsi(string[] dirs) {
+        var res = new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        string installer = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Installer");
+        foreach (var dir in dirs) {
+            if (!System.IO.Directory.Exists(dir)) continue;
+            foreach (var f in System.IO.Directory.GetFiles(dir, "*.lnk", System.IO.SearchOption.AllDirectories)) {
+                try {
+                    var b = System.IO.File.ReadAllBytes(f);
+                    var m = icoMsi.Match(System.Text.Encoding.Unicode.GetString(b));
+                    if (!m.Success && b.Length > 1) m = icoMsi.Match(System.Text.Encoding.Unicode.GetString(b, 1, b.Length - 1));
+                    if (!m.Success) continue;
+                    var ico = System.IO.Path.Combine(installer, m.Groups[1].Value);
+                    if (System.IO.File.Exists(ico)) res[System.IO.Path.GetFileNameWithoutExtension(f)] = ico;
+                } catch { }
+            }
+        }
+        return res;
+    }
     // Icone numero index d'un fichier .dll / .exe (actions integrees : "shell32.dll,27")
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     static extern int SHDefExtractIcon(string path, int index, uint flags, out IntPtr large, out IntPtr small, uint size);
@@ -472,13 +495,17 @@ function Get-AppIcon($a) {
             if (Test-Path -LiteralPath $prog -ErrorAction SilentlyContinue) { $path = $prog }
             else { $cmd = Get-Command $prog -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; if ($cmd) { $path = $cmd.Source } }
         }
-    } else { $path = "shell:AppsFolder\$($a.Id)" }
+    } else {
+        # Appli installee par un MSI dont Windows montre une icone generique : on lit son vrai .ico
+        if ($null -eq $script:msiIcones) { try { $script:msiIcones = [LanceurIcon]::IconesMsi([string[]]@([Environment]::GetFolderPath('CommonPrograms'), [Environment]::GetFolderPath('Programs'))) } catch { $script:msiIcones = @{} } }
+        $path = if ($script:msiIcones.ContainsKey($a.Name)) { "$($script:msiIcones[$a.Name]),0" } else { "shell:AppsFolder\$($a.Id)" }
+    }
     # Meme fichier d'icone pour beaucoup d'entrees (taches, pages Parametres) : extrait une seule fois
     if ($path -and $script:iconParChemin.ContainsKey($path)) { $img = $script:iconParChemin[$path] }
     else {
         $img = if (-not $path) { $null }
                elseif ($path -match '\.(jpg|png)$') { [LanceurIcon]::FromPicture($path, $iconPx) }                          # jeux Steam
-               elseif ($path -match '^(.+\.(dll|exe)),(-?\d+)$') { [LanceurIcon]::FromResource($Matches[1], [int]$Matches[3], $iconPx) }   # actions
+               elseif ($path -match '^(.+\.(dll|exe|ico)),(-?\d+)$') { [LanceurIcon]::FromResource($Matches[1], [int]$Matches[3], $iconPx) }   # actions, applis MSI
                else { [LanceurIcon]::Get($path, $iconPx) }
         if ($path) { $script:iconParChemin[$path] = $img }
     }
@@ -673,7 +700,7 @@ function Show-Results {
         $script:results = @(Find-Apps $Matches[2] 10)
     } else {
         $script:aliasMode = $null
-        $max = if ($box.Text -match '^\s*(steam|gog)\s') { 100 } else { 10 }   # "steam " / "gog " : toute la liste des jeux, qui defile
+        $max = if ($box.Text -match '^\s*(steam|gog|s)\s') { 100 } else { 10 }   # "steam " / "s " / "gog " : toute la liste des jeux, qui defile
         $script:results = @(Find-Apps $box.Text $max)
     }
     $list.BeginUpdate(); $list.Items.Clear()
@@ -725,7 +752,7 @@ function Start-Choice {
 
 # Clic droit sur une suggestion : lui donner un alias
 $itemMenu = New-Object Windows.Forms.ContextMenuStrip
-[void]$itemMenu.Items.Add('Donner un alias a cette appli', $null, {
+[void]$itemMenu.Items.Add('Ajouter un alias', $null, {
     $i = $list.SelectedIndex
     if ($i -ge 0 -and $i -lt $script:results.Count) {
         # Prepare "=NomAppli" dans la barre, curseur au debut : il suffit de taper l'alias puis Entree
@@ -737,6 +764,18 @@ $itemMenu = New-Object Windows.Forms.ContextMenuStrip
         $box.SelectionStart = 0
         $box.SelectionLength = 0
     }
+})
+# Clic droit > Ouvrir l'emplacement : l'Explorateur s'ouvre sur le programme (appli, jeu, raccourci) ou le disque.
+# Affiche seulement si l'entree a un vrai fichier derriere (pas les pages Parametres, actions, sites).
+# Les applis du Store en ont toujours un : leur paquet n'est cherche qu'au clic (ca prend un instant).
+$miEmplacement = $itemMenu.Items.Add("Ouvrir l'emplacement", $null, {
+    $i = $list.SelectedIndex
+    if ($i -ge 0 -and $i -lt $script:results.Count) { $app = $script:results[$i]; Reset-Bar; [void](Open-Emplacement $app) }
+})
+$itemMenu.Add_Opening({
+    $i = $list.SelectedIndex
+    $app = if ($i -ge 0 -and $i -lt $script:results.Count) { $script:results[$i] } else { $null }
+    $miEmplacement.Visible = [bool]$app -and ((Test-AppliStore $app) -or [bool](Get-Emplacement $app))
 })
 $list.ContextMenuStrip = $itemMenu
 $list.Add_MouseDown({ if ($_.Button -eq 'Right') { $i = $list.IndexFromPoint($_.Location); if ($i -ge 0) { $list.SelectedIndex = $i } } })
@@ -806,7 +845,7 @@ $timer.Start()
 # Rafraichir la liste des apps toutes les 30 min, seulement quand on n'est pas en train de taper
 $refresh = New-Object Windows.Forms.Timer
 $refresh.Interval = 30 * 60 * 1000
-$refresh.Add_Tick({ if (-not $box.Focused) { Import-Apps; Start-PrechargementIcones } })   # cache d'icones garde : seules les nouvelles sont chargees
+$refresh.Add_Tick({ if (-not $box.Focused) { Import-Apps; $script:msiIcones = $null; Start-PrechargementIcones } })   # cache d'icones garde : seules les nouvelles sont chargees
 $refresh.Start()
 
 # Raccourci global Ctrl+Alt+Espace, et touche Windows seule (si activee en haut du fichier)
@@ -823,7 +862,7 @@ $hk.add_HotKey({
 $menu = New-Object Windows.Forms.ContextMenuStrip
 [void]$menu.Items.Add('Gerer les alias...', $null, { Reset-Bar; Show-AliasManager })
 [void]$menu.Items.Add('Ouvrir le dossier des raccourcis', $null, { Reset-Bar; Start-Process explorer.exe "`"$raccourcisDir`"" })
-[void]$menu.Items.Add('Actualiser la liste des apps', $null, { Import-Apps; $script:icons = @{}; $script:iconParChemin = @{}; Start-PrechargementIcones })
+[void]$menu.Items.Add('Actualiser la liste des apps', $null, { Import-Apps; $script:icons = @{}; $script:iconParChemin = @{}; $script:msiIcones = $null; Start-PrechargementIcones })
 [void]$menu.Items.Add('-')
 $miGauche = $menu.Items.Add('A gauche', $null, { Set-Cote 'Gauche' })
 $miDroite = $menu.Items.Add('A droite', $null, { Set-Cote 'Droite' })

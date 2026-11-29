@@ -115,10 +115,12 @@ public static class LanceurSearch {
 }
 
 function ConvertTo-Key([string]$s) { [LanceurSearch]::Key($s) }
+# Cle de recherche d'un nom : une majuscule au milieu d'un mot en commence un nouveau ("drive" trouve OneDrive, "shell" PowerShell)
+function ConvertTo-NameKey([string]$name) { ConvertTo-Key ($name -creplace '(?<=\p{Ll})(?=\p{Lu})', ' ') }
 
 # Types de resultats (petite etiquette grise a cote de ce qui n'est pas une appli) et decalage de classement :
 # a qualite egale, les applis d'abord, les taches du Panneau de configuration (longues, nombreuses) en dernier.
-$typeBonus = @{ 'Appli' = 0; 'Raccourci' = 0; 'Commande' = 0; 'Action' = -50; 'Panneau de config.' = -50; 'Parametres' = -50; 'Tache' = -250 }
+$typeBonus = @{ 'Appli' = 0; 'Raccourci' = 0; 'Commande' = 0; 'Action' = -50; 'Disque' = -50; 'Panneau de config.' = -50; 'Parametres' = -50; 'Tache' = -250 }
 # Jeux : type -> prefixe de recherche (ils ne sortent qu'apres "steam " / "gog ", ou par un alias)
 $groupesJeux = @{ 'Steam' = 'steam'; 'GOG' = 'gog' }
 $iconePanneau    = '::{26EE0668-A00A-44D7-9371-BEB064C98683}'
@@ -150,7 +152,7 @@ $pagesParametres = [ordered]@{
 }
 
 function New-Entree($name, $id, $type, $target = $null, $iconPath = $null, $shell = $null) {
-    [pscustomobject]@{ Name = $name; Id = $id; Type = $type; Target = $target; IconPath = $iconPath; Shell = $shell; Key = (ConvertTo-Key $name); Aliases = @(); Idx = 0 }
+    [pscustomobject]@{ Name = $name; Id = $id; Type = $type; Target = $target; IconPath = $iconPath; Shell = $shell; Key = (ConvertTo-NameKey $name); Aliases = @(); Idx = 0 }
 }
 
 # ---- Actions integrees ----
@@ -160,19 +162,23 @@ $sys = Join-Path $env:WINDIR 'System32'
 $actions = [ordered]@{
     'action:corbeille'   = @{ Noms = @('Vider la corbeille', 'Empty Recycle Bin'); Icone = '::{645FF040-5081-101B-9F08-00AA002F954E}'; Faire = { Invoke-ViderCorbeille } }
     'action:arreter'     = @{ Noms = @('Arrêter le PC', 'Éteindre', 'Shut down'); Icone = "$sys\shell32.dll,27"
-        Faire = { if (Confirm-Action 'Arrêter' "Arrêter le PC maintenant ?") { shutdown.exe /s /t 0 } } }
+        Faire = { if (Confirm-Action 'Arrêter' "Arrêter le PC maintenant ?" -NonParDefaut) { shutdown.exe /s /t 0 } } }
     'action:redemarrer'  = @{ Noms = @('Redémarrer', 'Restart', 'Reboot'); Icone = "$sys\imageres.dll,228"
-        Faire = { if (Confirm-Action 'Redémarrer' "Redémarrer le PC maintenant ?") { shutdown.exe /r /t 0 } } }
+        Faire = { if (Confirm-Action 'Redémarrer' "Redémarrer le PC maintenant ?" -NonParDefaut) { shutdown.exe /r /t 0 } } }
     'action:deconnecter' = @{ Noms = @('Se déconnecter', 'Sign out', 'Log off'); Icone = "$sys\shell32.dll,176"
-        Faire = { if (Confirm-Action 'Se déconnecter' "Fermer ta session Windows maintenant ?") { shutdown.exe /l } } }
+        Faire = { if (Confirm-Action 'Se déconnecter' "Fermer ta session Windows maintenant ?" -NonParDefaut) { shutdown.exe /l } } }
     'action:veille'      = @{ Noms = @('Mettre en veille', 'Veille', 'Sleep'); Icone = "$sys\imageres.dll,96"
-        Faire = { [void][Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false) } }
+        Faire = { if (Confirm-Action 'Veille' "Mettre le PC en veille maintenant ?" -NonParDefaut) { [void][Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false) } } }
     'action:verrouiller' = @{ Noms = @('Verrouiller', 'Lock'); Icone = "$sys\imageres.dll,54"
         Faire = { Start-Process rundll32.exe -ArgumentList 'user32.dll,LockWorkStation' } }
 }
 function Get-ActionEntrees { foreach ($id in $actions.Keys) { foreach ($n in $actions[$id].Noms) { New-Entree $n $id 'Action' $null $actions[$id].Icone } } }
 # Question Oui / Non, Oui par defaut (Entree confirme)
-function Confirm-Action([string]$titre, [string]$question) { [Windows.Forms.MessageBox]::Show($question, $titre, 'YesNo', 'Warning', 'Button1') -eq 'Yes' }
+# Avec -NonParDefaut (arreter, redemarrer, se deconnecter, veille) : Non par defaut, Entree seule n'eteint jamais le PC.
+# Sans (vider la corbeille) : Oui par defaut, "corb", Entree, Entree.
+function Confirm-Action([string]$titre, [string]$question, [switch]$NonParDefaut) {
+    [Windows.Forms.MessageBox]::Show($question, $titre, 'YesNo', 'Warning', $(if ($NonParDefaut) { 'Button2' } else { 'Button1' })) -eq 'Yes'
+}
 # Demande toujours (la confirmation de Windows peut etre desactivee), puis vide la corbeille
 function Invoke-ViderCorbeille {
     $n = (New-Object -ComObject Shell.Application).Namespace(10).Items().Count
@@ -232,6 +238,160 @@ function Get-JeuxStamp {
     $steam = @(foreach ($d in @(Get-SteamBibliotheques)) { [string](Get-Item -LiteralPath $d).LastWriteTimeUtc.Ticks })
     $gog = @(foreach ($g in @(Get-GogJeux)) { [string]$g.Id })
     ($steam + $gog) -join ','
+}
+
+# ---- Disques ----
+# Disques du PC et cles USB : "Windows (C:)", "Disque local (D:)", "Disque externe (E:)".
+# "disque", "lecteur" ou "drive" les liste tous ; "ext", "externe" ou "usb" seulement les externes branches.
+if (-not ('LanceurDisques' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class LanceurDisques {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr sec, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(IntPtr h, uint code, byte[] inBuf, int inSize, byte[] outBuf, int outSize, out int returned, IntPtr overlapped);
+    // Bus du disque d'une lettre (STORAGE_DEVICE_DESCRIPTOR.BusType), ou -1
+    static int Bus(char lettre) {
+        IntPtr h = CreateFile(@"\\.\" + lettre + ":", 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (h == new IntPtr(-1)) return -1;
+        try {
+            var q = new byte[12]; var d = new byte[1024]; int n;
+            if (!DeviceIoControl(h, 0x2D1400, q, q.Length, d, d.Length, out n, IntPtr.Zero) || n < 32) return -1;   // IOCTL_STORAGE_QUERY_PROPERTY
+            return BitConverter.ToInt32(d, 28);
+        } finally { CloseHandle(h); }
+    }
+    // "E:\|Nom|1" pour chaque disque local pret (1 = externe : amovible, ou sur bus USB / FireWire / SD / MMC).
+    // Les lecteurs reseau sont exclus : en interroger un deconnecte peut bloquer plusieurs secondes.
+    public static string[] Liste() {
+        var res = new System.Collections.Generic.List<string>();
+        foreach (var d in System.IO.DriveInfo.GetDrives()) {
+            try {
+                if (d.DriveType != System.IO.DriveType.Removable && d.DriveType != System.IO.DriveType.Fixed) continue;
+                if (!d.IsReady) continue;
+                int bus = d.DriveType == System.IO.DriveType.Removable ? 7 : Bus(d.Name[0]);
+                bool ext = d.DriveType == System.IO.DriveType.Removable || bus == 7 || bus == 4 || bus == 12 || bus == 13;
+                res.Add(d.Name + "|" + d.VolumeLabel + "|" + (ext ? "1" : "0"));
+            } catch { }
+        }
+        return res.ToArray();
+    }
+    // Dossier connu de Windows (Program Files...) d'apres son GUID, pour retrouver le programme d'une appli
+    [DllImport("shell32.dll")] static extern int SHGetKnownFolderPath([MarshalAs(UnmanagedType.LPStruct)] Guid id, uint flags, IntPtr token, out IntPtr path);
+    public static string DossierConnu(Guid id) {
+        IntPtr p;
+        if (SHGetKnownFolderPath(id, 0, IntPtr.Zero, out p) != 0) return null;
+        try { return Marshal.PtrToStringUni(p); } finally { Marshal.FreeCoTaskMem(p); }
+    }
+}
+'@
+}
+function Get-DisqueEntrees {
+    foreach ($d in [LanceurDisques]::Liste()) {
+        $racine, $nom, $ext = $d -split '\|', 3
+        $lettre = $racine.TrimEnd('\'); $externe = $ext -eq '1'
+        $affiche = if ($nom) { "$nom ($lettre)" } elseif ($externe) { "Disque externe ($lettre)" } else { "Disque local ($lettre)" }
+        $e = New-Entree $affiche "disque:$lettre|$nom" 'Disque' $racine
+        # Lettre d'abord et cles de meme longueur : a egalite, les disques sortent dans l'ordre C:, D:, E:...
+        $e.Key = (ConvertTo-Key "$lettre $affiche disque disques lecteur drive$(if ($externe) { ' externe external usb' })").PadRight(100)
+        $e
+    }
+}
+function Get-DisqueStamp { [IO.Directory]::GetLogicalDrives() -join '' }
+# Une cle USB branchee ou retiree : on echange seulement les disques (le reste de la liste est garde)
+function Update-Disques {
+    $script:disqueStamp = Get-DisqueStamp
+    $script:baseApps = @($script:baseApps | Where-Object { $_.Type -ne 'Disque' }) + @(Get-DisqueEntrees)
+    Update-Aliases
+}
+
+# ---- Emplacement (clic droit > Ouvrir l'emplacement) ----
+# Vrai fichier vise par un .lnk, s'il existe (la "cible" d'un raccourci MSI n'est que son icone, dans Windows\Installer)
+function Get-LnkCible([string]$lnk) {
+    $it = (New-Object -ComObject Shell.Application).NameSpace([IO.Path]::GetDirectoryName($lnk)).ParseName([IO.Path]::GetFileName($lnk))
+    $t = if ($it -and $it.IsLink) { $it.GetLink.Path }
+    if ($t -and $t -notmatch '\\Installer\\\{' -and (Test-Path -LiteralPath $t)) { $t }
+}
+# Appli du Store ("Famille_hash!IdAppli") : son programme, d'apres le manifeste du paquet (~0,4 s la premiere fois)
+function Test-AppliStore($app) { -not $app.Target -and $app.Id -match '^[^\\]+_[a-z0-9]+![^\\]+$' }
+function Get-EmplacementStore($app) {
+    $famille, $idAppli = $app.Id -split '!', 2
+    $pkg = Get-AppxPackage -Name ($famille -replace '_[^_]+$', '') -ErrorAction SilentlyContinue | Where-Object PackageFamilyName -eq $famille | Select-Object -First 1
+    if (-not $pkg -or -not $pkg.InstallLocation) { return }
+    try {
+        [xml]$m = [IO.File]::ReadAllText((Join-Path $pkg.InstallLocation 'AppxManifest.xml'))
+        $exe = ($m.Package.Applications.Application | Where-Object Id -eq $idAppli | Select-Object -First 1).Executable
+        if ($exe) { $p = Join-Path $pkg.InstallLocation $exe; if (Test-Path -LiteralPath $p) { return $p } }
+    } catch { }
+    $pkg.InstallLocation
+}
+# Appli du menu Demarrer : d'apres son identifiant ("{GUID de dossier connu}\dossier\appli.exe"), sinon le raccourci du meme nom
+function Get-EmplacementAppli($app) {
+    if (Test-AppliStore $app) { return Get-EmplacementStore $app }
+    if ($app.Id -match '^(\{[0-9A-Fa-f-]{36}\})\\(.+)$') {
+        $racine = [LanceurDisques]::DossierConnu([Guid]$Matches[1])
+        if ($racine) { $p = Join-Path $racine $Matches[2]; if (Test-Path -LiteralPath $p) { return $p } }
+    }
+    if (Test-Path -LiteralPath $app.Id -ErrorAction SilentlyContinue) { return $app.Id }
+    foreach ($d in [Environment]::GetFolderPath('CommonPrograms'), [Environment]::GetFolderPath('Programs')) {
+        $lnk = Get-ChildItem -LiteralPath $d -Filter "$($app.Name).lnk" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($lnk) { return Get-LnkCible $lnk.FullName }
+    }
+}
+# Dossier d'installation d'un jeu Steam, et son programme principal (nomme comme le jeu, puis a la racine, puis le plus gros)
+function Get-SteamJeuDossier([string]$id) {
+    foreach ($dir in Get-SteamBibliotheques) {
+        $acf = Join-Path $dir "appmanifest_$id.acf"; if (-not [IO.File]::Exists($acf)) { continue }
+        $sous = [regex]::Match([IO.File]::ReadAllText($acf, [Text.Encoding]::UTF8), '"installdir"\s+"([^"]+)"').Groups[1].Value
+        $d = Join-Path $dir "common\$sous"; if ($sous -and [IO.Directory]::Exists($d)) { return $d }
+    }
+}
+function Find-JeuExe([string]$dossier, [string]$nom) {
+    $ignore = '\\(_?CommonRedist|Redist\w*|DirectX|DXMin|PhysX|vcredist|EasyAntiCheat|BattlEye|EpicOnlineServices|__Installer|Support|tools)\\|' +
+              '\\[^\\]*(unins|install|crash|redist|setup|vc_|prereq|dotnet|oalinst|helper|reporter|dump|launcher|patch|config|settings)[^\\]*$'
+    $noms = @(ConvertTo-Key $nom; ConvertTo-Key (Split-Path $dossier -Leaf)) | ForEach-Object { $_ -replace '[^a-z0-9]', '' }
+    $tous = @([IO.Directory]::EnumerateFiles($dossier, '*.exe', 'AllDirectories'))
+    $exes = @($tous | Where-Object { $_ -notmatch $ignore }); if (-not $exes.Count) { $exes = $tous }
+    $exes | Sort-Object @{ e = { $n = (ConvertTo-Key ([IO.Path]::GetFileNameWithoutExtension($_))) -replace '[^a-z0-9]', ''
+                                $n.Length -ge 4 -and @($noms | Where-Object { $_.Contains($n.Substring(0, 4)) }).Count -gt 0 }; Descending = $true },
+                        @{ e = { [IO.Path]::GetDirectoryName($_) -eq $dossier }; Descending = $true },
+                        @{ e = { (New-Object IO.FileInfo $_).Length }; Descending = $true } | Select-Object -First 1
+}
+# Fichier ou dossier ou se trouve une entree, ou rien (pages Parametres, Panneau de configuration, actions, sites)
+function Get-Emplacement($app) {
+    if (-not $app) { return }
+    switch ($app.Type) {
+        'Steam'  { return Get-SteamJeuDossier ($app.Id -replace '^steam:') }
+        'GOG'    { return $app.Target }
+        'Disque' { return $app.Target }
+        { $_ -in 'Site', 'Action', 'Parametres', 'Panneau de config.', 'Tache' } { return }
+    }
+    if ($app.Target) {
+        if ($app.Target -match '\.url$') { return }
+        if ($app.Target -match '\.lnk$') { return Get-LnkCible $app.Target }
+        $p = (Split-Commande $app.Target)[0]
+        if (Test-Path -LiteralPath $p -ErrorAction SilentlyContinue) { return $p }
+        return
+    }
+    Get-EmplacementAppli $app
+}
+# Ouvre l'Explorateur sur l'entree : son dossier avec le fichier selectionne, ou le dossier lui-meme
+function Open-Emplacement($app) {
+    $p = Get-Emplacement $app
+    if ($app.Type -eq 'Steam' -and $p) { $exe = Find-JeuExe $p $app.Name; if ($exe) { $p = $exe } }
+    if (-not $p) { return $false }
+    if (Test-Path -LiteralPath $p -PathType Container) { Start-Process explorer.exe "`"$p`"" } else { Start-Process explorer.exe "/select,`"$p`"" }
+    $true
+}
+
+# Texte tape qui ne correspond a rien : lancable seulement si c'est une URL, un fichier ou dossier, ou une commande
+function Test-Lancable([string]$texte) {
+    if (-not $texte) { return $false }
+    if ($texte -match '^[a-z][a-z0-9+.-]*:(//|[^\\])') { return $true }   # URL ou protocole (https://, mailto:, ms-settings:)
+    $p, $a = Split-Commande $texte
+    if (Test-Path -LiteralPath $p -ErrorAction SilentlyContinue) { return $true }
+    [bool](Get-Command $p -CommandType Application -ErrorAction SilentlyContinue)
 }
 
 function Import-Apps {
@@ -297,6 +457,9 @@ function Import-Apps {
     # Jeux Steam et GOG installes (cherches seulement apres "steam " / "gog ")
     try { $list += @(Get-JeuxEntrees); $script:jeuxStamp = Get-JeuxStamp }
     catch { Write-JournalSiDispo "Jeux non charges : $($_.Exception.Message)" }
+    # Disques du PC et cles USB
+    try { $list += @(Get-DisqueEntrees) } catch { Write-JournalSiDispo "Disques non charges : $($_.Exception.Message)" }
+    $script:disqueStamp = Get-DisqueStamp
     $script:baseApps = $list   # liste sans les alias : Update-Aliases la reprend en quelques ms
     $script:appsLoadedAt = Get-Date
     $script:raccourcisStamp = Get-RaccourcisStamp
@@ -334,7 +497,12 @@ function Resolve-Cible([string]$cible, $list = $script:baseApps, $parNom = $scri
     if ($cible -match '[\\/:.]') { return $null }
     $best = $null
     $kc = ConvertTo-Key $cible   # debut de nom : applis, raccourcis, pages Parametres, jeux, actions (pas les commandes)
-    foreach ($a in $list) { if ($a.Type -ne 'Commande' -and $a.Key.StartsWith($kc, [StringComparison]::Ordinal) -and (-not $best -or $a.Name.Length -lt $best.Name.Length)) { $best = $a } }
+    $kcs = $kc.Replace(' ', '')   # "One Drive" et "OneDrive" : meme debut, espaces ignores
+    foreach ($a in $list) {
+        if ($a.Type -eq 'Commande') { continue }
+        $ok = $a.Key.StartsWith($kc, [StringComparison]::Ordinal) -or $a.Key.Replace(' ', '').StartsWith($kcs, [StringComparison]::Ordinal)
+        if ($ok -and (-not $best -or $a.Name.Length -lt $best.Name.Length)) { $best = $a }
+    }
     $best
 }
 
@@ -402,10 +570,12 @@ function Get-MenuDemarrerStamp {
 function Update-AppsIfStale {
     if ((Get-RaccourcisStamp) -ne $script:raccourcisStamp -or (Get-MenuDemarrerStamp) -ne $script:menuStamp -or (Get-JeuxStamp) -ne $script:jeuxStamp) { Import-Apps }
     elseif ((Get-Item $aliasFile).LastWriteTime -ne $script:aliasStamp) { Update-Aliases }   # alias seuls : instantane
+    elseif ((Get-DisqueStamp) -ne $script:disqueStamp) { Update-Disques }                     # cle USB branchee ou retiree
 }
 
 # Toujours entourer le resultat de @(...) : avec un seul resultat, PowerShell 5.1 renvoie l'objet seul
 function Find-Apps([string]$text, [int]$max = 15) {
+    if ($text -match '^\s*s\s(.*)$' -and $script:groups -contains 'steam') { $text = "steam $($Matches[1])" }   # "s dark" : raccourci de "steam dark"
     $idx = [LanceurSearch]::Find($script:keys, $script:aliasArr, $script:hits, $script:bonus, $script:groups, $text, $max)
     @(foreach ($i in $idx) { $script:apps[$i] })
 }
@@ -447,7 +617,9 @@ function Invoke-Launch($app, [string]$text) {
             try { $script:hist | ConvertTo-Json | Set-Content -Encoding UTF8 $histFile } catch {}
             return $true
         }
-        if ($text) { Write-JournalSiDispo "Lancement : $text"; Start-Process $text; return $true }
+        # Texte qui ne correspond a rien : lance seulement si c'est lancable (URL, fichier ou dossier, commande) ; une faute de frappe ne fait rien
+        if (Test-Lancable $text) { Write-JournalSiDispo "Lancement : $text"; Start-Cible $text; return $true }
+        if ($text) { return $false }
     } catch {
         Write-JournalSiDispo "Echec du lancement : $(if ($app) { "$($app.Name) [$($app.Id)]" } else { $text }) : $($_.Exception.Message)"
         [Windows.Forms.MessageBox]::Show("Impossible de lancer : $(if ($app) { $app.Name } else { $text })", 'Lanceur') | Out-Null
