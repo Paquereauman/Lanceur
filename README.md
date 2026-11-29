@@ -37,6 +37,13 @@ PowerShell 5.1 that ships with Windows. The interface is in French.
 - **Drives**: `disque` (or `lecteur`, `drive`) lists every drive, `ext` (or `externe`, `usb`) only the external ones plugged in.
 - **Open location**: right-click a suggestion → *Ouvrir l'emplacement* opens Explorer on the app's program (Store apps
   included), a game's exe, a shortcut's target or a drive.
+- **Quick uninstall**: right-click an app → *Désinstaller*. One question (No by default) that also lists what will go
+  to the Recycle Bin afterwards, then it runs without the program's wizard: Microsoft Store apps are removed in the
+  background, Scoop apps with `scoop uninstall --purge`, other programs with their silent uninstall (their own quiet
+  command, `msiexec /x … /qn` for MSI, `/VERYSILENT` for Inno Setup, `/S` for NSIS; Windows still asks for admin
+  rights for programs installed for the whole PC). Steam games go through Steam. Leftovers named exactly like the
+  program (install folder, AppData, ProgramData, Start menu and desktop shortcuts) go to the **Recycle Bin**, never
+  deleted outright. Your own shortcuts and browser web apps are never offered.
 - A capital inside a name starts a word: `drive` finds OneDrive, `shell` finds PowerShell.
 - Enter on a typo does nothing (no more error message).
 - **Games, on demand**: installed Steam and GOG games stay out of the normal results. Type `steam ` first:

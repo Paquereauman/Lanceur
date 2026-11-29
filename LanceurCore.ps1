@@ -409,6 +409,180 @@ function Open-Emplacement($app) {
     $true
 }
 
+# ---- Desinstallation (clic droit > Desinstaller) ----
+# Silencieuse : sans l'assistant du programme. Les restes (dossiers au nom exact du programme, raccourcis) vont a la corbeille.
+
+# Programmes inscrits dans "Applications et fonctionnalites" (registre Uninstall, 64 et 32 bits, machine et utilisateur)
+function Get-ProgrammesInstalles {
+    $res = New-Object Collections.ArrayList
+    $sources = @(
+        @([Microsoft.Win32.Registry]::LocalMachine, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', $true),
+        @([Microsoft.Win32.Registry]::LocalMachine, 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall', $true),
+        @([Microsoft.Win32.Registry]::CurrentUser, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', $false))
+    foreach ($s in $sources) {
+        $k = $s[0].OpenSubKey($s[1]); if (-not $k) { continue }
+        foreach ($n in $k.GetSubKeyNames()) {
+            $g = $k.OpenSubKey($n); if (-not $g) { continue }
+            $nom = $g.GetValue('DisplayName'); $desinst = $g.GetValue('UninstallString')
+            if ($nom -and $desinst -and -not $g.GetValue('SystemComponent') -and -not $g.GetValue('ParentKeyName')) {
+                $icone = "$($g.GetValue('DisplayIcon'))" -replace '^"|"?,-?\d+$|"$', ''
+                [void]$res.Add([pscustomobject]@{
+                    Nom = $nom; Editeur = $g.GetValue('Publisher'); Dossier = "$($g.GetValue('InstallLocation'))".Trim('"').TrimEnd('\')
+                    Icone = $icone; Desinst = $desinst; Silencieuse = $g.GetValue('QuietUninstallString')
+                    Msi = ($g.GetValue('WindowsInstaller') -eq 1) -and ($n -match '^\{[0-9A-Fa-f-]{36}\}$'); Code = $n
+                    Machine = $s[2]; Cle = "$($s[0].Name)\$($s[1])\$n"
+                })
+            }
+            $g.Close()
+        }
+        $k.Close()
+    }
+    , $res
+}
+
+# Programme installe qui correspond a une entree de la barre : par son fichier (dossier d'installation, icone), sinon par son nom
+function Find-Programme($app) {
+    if (-not $app -or (Test-AppliStore $app)) { return }
+    $progs = Get-ProgrammesInstalles
+    $exe = Get-Emplacement $app
+    if ($exe) {
+        foreach ($p in $progs) {
+            if ($p.Icone -and $p.Icone -ieq $exe) { return $p }
+            if ($p.Dossier -and $p.Dossier.Length -gt 3 -and $exe.StartsWith($p.Dossier + '\', [StringComparison]::OrdinalIgnoreCase)) { return $p }
+        }
+    }
+    $k = ConvertTo-Key $app.Name
+    foreach ($p in $progs) { if ((ConvertTo-Key $p.Nom) -eq $k) { return $p } }
+    # nom suivi d'une version ou d'une architecture : "7-Zip 24.08 (x64)" pour "7-Zip"
+    foreach ($p in $progs) { $kp = ConvertTo-Key $p.Nom; if ($kp.StartsWith("$k ") -and $kp.Substring($k.Length) -match '^\s*[\d.(]') { return $p } }
+}
+
+# Ce qu'on sait desinstaller : appli du Store, jeu Steam, ou programme inscrit dans le registre
+function Get-Desinstallable($app) {
+    if (-not $app) { return }
+    if (Test-AppliStore $app) { return @{ Genre = 'Store'; Nom = $app.Name } }
+    if ($app.Type -eq 'Steam') { return @{ Genre = 'Steam'; Nom = $app.Name; Id = ($app.Id -replace '^steam:') } }
+    # Seulement les applis du menu Demarrer : pas tes raccourcis perso (ils ont une cible), ni les applis web d'un navigateur
+    if ($app.Type -ne 'Appli' -or $app.Target -or $app.Id -match '_crx_') { return }
+    # Installe avec Scoop (~\scoop\apps\<nom>\...) : "scoop uninstall <nom> --purge" enleve tout, donnees comprises
+    if ("$($app.Id)" -match '\\scoop\\apps\\([^\\]+)\\') { return @{ Genre = 'Scoop'; Nom = $app.Name; Paquet = $Matches[1] } }
+    $p = Find-Programme $app
+    if ($p) { return @{ Genre = 'Programme'; Nom = $p.Nom; Prog = $p } }
+}
+
+# Commande de desinstallation silencieuse d'un programme : @(programme, arguments, silencieuse?)
+function Get-CommandeSilencieuse($p) {
+    if ($p.Silencieuse) {
+        $c = Split-Commande $p.Silencieuse
+        # Inno Setup propose /SILENT (barre de progression) : /VERYSILENT n'affiche rien du tout
+        if ([IO.Path]::GetFileName($c[0]) -match '^unins\d+\.exe$') { return @($c[0], '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', $true) }
+        return @($c[0], $c[1], $true)
+    }
+    if ($p.Msi) { return @('msiexec.exe', "/x $($p.Code) /qn /norestart", $true) }
+    $c = Split-Commande $p.Desinst
+    if ($c[0] -match 'msiexec' -and $c[1] -match '(\{[0-9A-Fa-f-]{36}\})') { return @('msiexec.exe', "/x $($Matches[1]) /qn /norestart", $true) }
+    $fichier = [IO.Path]::GetFileName($c[0])
+    if ($fichier -match '^unins\d+\.exe$') { return @($c[0], "$($c[1]) /VERYSILENT /SUPPRESSMSGBOXES /NORESTART".Trim(), $true) }   # Inno Setup
+    if ($fichier -match '^(uninst|uninstall)[^\\]*\.exe$') { return @($c[0], "$($c[1]) /S".Trim(), $true) }                         # NSIS (le plus courant)
+    @($c[0], $c[1], $false)   # inconnu : l'assistant du programme s'ouvrira
+}
+
+# Dossiers restants d'un programme : au nom EXACT du programme ou de son dossier d'installation, jamais un dossier systeme.
+# Ils vont a la corbeille (recuperables), pas en suppression definitive.
+$dossiersProteges = 'windows', 'microsoft', 'program files', 'program files (x86)', 'programdata', 'users', 'packages', 'temp', 'programs',
+                    'google', 'mozilla', 'common files', 'microsoft shared', 'nvidia corporation', 'intel', 'amd', 'steam', 'appdata', 'local', 'roaming'
+function Get-Restes($d, $app) {
+    $noms = New-Object Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+    $chemins = New-Object Collections.ArrayList
+    if ($d.Prog -and $d.Prog.Dossier) {
+        [void]$noms.Add([IO.Path]::GetFileName($d.Prog.Dossier))
+        if (Test-Path -LiteralPath $d.Prog.Dossier -PathType Container) { [void]$chemins.Add($d.Prog.Dossier) }
+    }
+    foreach ($n in @($app.Name, ($d.Nom -replace '\s+v?\d+(\.\d+)+.*$', '' -replace '\s*\((x64|x86|64-bit|32-bit)\)\s*$', ''))) { if ($n) { [void]$noms.Add($n.Trim()) } }
+    $bases = @($env:APPDATA, $env:LOCALAPPDATA, (Join-Path $env:LOCALAPPDATA 'Programs'), $env:ProgramData)
+    foreach ($n in $noms) {
+        if ($n.Length -lt 3 -or $dossiersProteges -contains $n.ToLower()) { continue }
+        foreach ($b in $bases) {
+            $c = Join-Path $b $n; if (Test-Path -LiteralPath $c -PathType Container) { [void]$chemins.Add($c) }
+            if ($d.Prog -and $d.Prog.Editeur -and $dossiersProteges -notcontains "$($d.Prog.Editeur)".ToLower()) {
+                $c = Join-Path (Join-Path $b $d.Prog.Editeur) $n; if (Test-Path -LiteralPath $c -PathType Container) { [void]$chemins.Add($c) }
+            }
+        }
+    }
+    # Raccourcis du menu Demarrer et du bureau au nom de l'appli
+    foreach ($dir in [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('CommonPrograms'), [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('CommonDesktopDirectory')) {
+        $f = Join-Path $dir "$($app.Name).lnk"; if (Test-Path -LiteralPath $f) { [void]$chemins.Add($f) }
+    }
+    # Jamais une racine de disque ni un dossier de base
+    @($chemins | Select-Object -Unique | Where-Object { $_.Length -gt 3 -and $bases -notcontains $_ -and $dossiersProteges -notcontains ([IO.Path]::GetFileName($_)).ToLower() })
+}
+function Move-VersCorbeille([string]$chemin) {
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    try {
+        if (Test-Path -LiteralPath $chemin -PathType Container) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($chemin, 'OnlyErrorDialogs', 'SendToRecycleBin') }
+        else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($chemin, 'OnlyErrorDialogs', 'SendToRecycleBin') }
+        $true
+    } catch { Write-JournalSiDispo "Reste non deplace ($chemin) : $($_.Exception.Message)"; $false }
+}
+
+# Lance la desinstallation (sans attendre). Renvoie un suivi : @{ Nom; Fini = { ... }; ... } ou $null si annule.
+function Start-Desinstallation($app) {
+    $d = Get-Desinstallable $app; if (-not $d) { return }
+    # Une seule question, qui montre aussi ce qui ira a la corbeille apres
+    $restes = if ($d.Genre -eq 'Programme') { @(Get-Restes $d $app) } else { @() }
+    $q = "Désinstaller « $($d.Nom) » maintenant, sans l'assistant ?"
+    if ($restes.Count) {
+        $q += "`n`nIra ensuite à la corbeille (récupérable) :`n" + (($restes | Select-Object -First 8 | ForEach-Object { "   $_" }) -join "`n")
+        if ($restes.Count -gt 8) { $q += "`n   ... et $($restes.Count - 8) autre(s)" }
+    }
+    if ($d.Genre -eq 'Scoop') { $q += "`n`nScoop supprimera aussi ses données (--purge)." }
+    if ($d.Genre -eq 'Steam') { $q = "Désinstaller « $($d.Nom) » avec Steam ?" }
+    if (-not (Confirm-Action 'Désinstaller' $q -NonParDefaut)) { return }
+    $d.Restes = $restes
+    Write-JournalSiDispo "Desinstallation : $($d.Nom) [$($d.Genre)]"
+    switch ($d.Genre) {
+        'Steam' { Start-Process "steam://uninstall/$($d.Id)"; return @{ Nom = $d.Nom; Genre = 'Steam'; Debut = Get-Date } }
+        'Scoop' {
+            $ps = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+            $proc = Start-Process $ps -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command scoop uninstall $($d.Paquet) --purge" -WindowStyle Hidden -PassThru
+            return @{ Nom = $d.Nom; Genre = 'Scoop'; Process = $proc; App = $app; D = $d; Debut = Get-Date }
+        }
+        'Store' {
+            $famille = ($app.Id -split '!', 2)[0]
+            $pkg = Get-AppxPackage -Name ($famille -replace '_[^_]+$', '') -ErrorAction SilentlyContinue | Where-Object PackageFamilyName -eq $famille | Select-Object -First 1
+            if (-not $pkg) { return }
+            $ps = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+            $proc = Start-Process $ps -ArgumentList "-NoProfile -WindowStyle Hidden -Command Remove-AppxPackage -Package '$($pkg.PackageFullName)'" -WindowStyle Hidden -PassThru
+            return @{ Nom = $d.Nom; Genre = 'Store'; Famille = $famille; Process = $proc; App = $app; D = $d; Debut = Get-Date }
+        }
+        'Programme' {
+            $prog, $args2, $silencieux = Get-CommandeSilencieuse $d.Prog
+            $p = @{ FilePath = $prog; PassThru = $true }; if ($args2) { $p.ArgumentList = $args2 }
+            if ($d.Prog.Machine) { $p.Verb = 'RunAs' }   # programme installe pour tout le PC : Windows demande l'autorisation (UAC)
+            try { $proc = Start-Process @p } catch { Write-JournalSiDispo "Desinstallation annulee ou impossible : $($_.Exception.Message)"; return }
+            return @{ Nom = $d.Nom; Genre = 'Programme'; Cle = $d.Prog.Cle; Process = $proc; App = $app; D = $d; Silencieux = $silencieux; Debut = Get-Date }
+        }
+    }
+}
+
+# Desinstallation terminee ? (le programme a disparu du registre / le paquet du Store n'est plus la)
+function Test-DesinstallationFinie($s) {
+    switch ($s.Genre) {
+        'Programme' { return -not (Test-Path ("Registry::" + $s.Cle)) }
+        'Store'     { return $s.Process.HasExited -and -not (Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object PackageFamilyName -eq $s.Famille) }
+        'Scoop'     { return $s.Process.HasExited }
+        default     { return $true }
+    }
+}
+# Apres la desinstallation : les restes a la corbeille. Renvoie leur nombre.
+function Clear-Restes($s) {
+    # Seulement ce qui a ete montre dans la question et qui existe encore (le desinstalleur a souvent deja enleve le dossier du programme)
+    if (-not $s.D -or -not $s.D.Restes) { return 0 }
+    $n = 0
+    foreach ($c in $s.D.Restes) { if ((Test-Path -LiteralPath $c) -and (Move-VersCorbeille $c)) { $n++; Write-JournalSiDispo "Reste a la corbeille : $c" } }
+    $n
+}
+
 # Texte tape qui ne correspond a rien : lancable seulement si c'est une URL, un fichier ou dossier, ou une commande
 function Test-Lancable([string]$texte) {
     if (-not $texte) { return $false }

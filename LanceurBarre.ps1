@@ -796,10 +796,43 @@ $miEmplacement = $itemMenu.Items.Add("Ouvrir l'emplacement", $null, {
     $i = $list.SelectedIndex
     if ($i -ge 0 -and $i -lt $script:results.Count) { $app = $script:results[$i]; Reset-Bar; [void](Open-Emplacement $app) }
 })
+# Clic droit > Desinstaller : silencieux (sans l'assistant du programme), une seule confirmation (Non par defaut),
+# puis les restes a la corbeille. Suivi en arriere-plan : la barre reste utilisable.
+$miDesinstaller = $itemMenu.Items.Add('Désinstaller', $null, {
+    $i = $list.SelectedIndex
+    if ($i -lt 0 -or $i -ge $script:results.Count) { return }
+    $app = $script:results[$i]; Reset-Bar
+    $s = Start-Desinstallation $app
+    if ($s) { [void]$script:desinstallations.Add($s); Show-Flash "Désinstallation de $($s.Nom)..."; $suiviDesinstall.Start() }
+})
+$script:desinstallations = New-Object Collections.ArrayList
+$suiviDesinstall = New-Object Windows.Forms.Timer
+$suiviDesinstall.Interval = 1000
+$suiviDesinstall.Add_Tick({
+    foreach ($s in @($script:desinstallations)) {
+        $fini = Test-DesinstallationFinie $s
+        $sorti = try { $s.Process -and $s.Process.HasExited } catch { $false }   # processus eleve (UAC) : pas toujours lisible
+        $duree = ((Get-Date) - $s.Debut).TotalSeconds
+        if ($fini) {
+            $script:desinstallations.Remove($s)
+            $n = Clear-Restes $s
+            Write-Journal "Desinstalle : $($s.Nom) ($n reste(s) a la corbeille)"
+            Import-Apps; Start-PrechargementIcones
+            Show-Flash ([char]0x2713 + " $($s.Nom) désinstallé" + $(if ($n) { " · $n reste(s) à la corbeille" } else { '' }))
+        } elseif (($sorti -and $duree -gt 20) -or $duree -gt 900) {
+            # le desinstalleur s'est ferme sans rien enlever (UAC refuse, assistant annule), ou 15 min depassees
+            $script:desinstallations.Remove($s)
+            Write-Journal "Desinstallation non terminee : $($s.Nom)"
+            Show-Flash "Désinstallation de $($s.Nom) annulée"
+        }
+    }
+    if (-not $script:desinstallations.Count) { $suiviDesinstall.Stop() }
+})
 $itemMenu.Add_Opening({
     $i = $list.SelectedIndex
     $app = if ($i -ge 0 -and $i -lt $script:results.Count) { $script:results[$i] } else { $null }
     $miEmplacement.Visible = [bool]$app -and ((Test-AppliStore $app) -or [bool](Get-Emplacement $app))
+    $miDesinstaller.Visible = [bool]$app -and [bool](Get-Desinstallable $app)
 })
 $list.ContextMenuStrip = $itemMenu
 $list.Add_MouseDown({ if ($_.Button -eq 'Right') { $i = $list.IndexFromPoint($_.Location); if ($i -ge 0) { $list.SelectedIndex = $i } } })
