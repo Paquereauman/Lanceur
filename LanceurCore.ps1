@@ -614,6 +614,11 @@ function Start-Desinstallation($app) {
                 '# 3. les programmes qui ont charge ses fichiers (Explorateur pour iCloud Drive, Outlook pour son complement...)'
                 'foreach ($p in Get-Process) { try { if (@($p.Modules | Where-Object { Test-Dans $_.FileName }).Count) { Stop-Process -Id $p.Id -Force } } catch { } }'
                 'Start-Sleep -Milliseconds 1500'
+                $(if ("$($d.Prog.Editeur) $($d.Nom)" -match 'Apple|iCloud') {
+                    # 4. Deconnexion du compte (iCloud refuse sinon) : indicateur "connecte" et identifiants Apple enregistres dans Windows
+                    'Remove-ItemProperty -Path ''HKCU:\SOFTWARE\Apple Inc.\Internet Services'' -Name SignedIn -ErrorAction SilentlyContinue' + "`r`n" +
+                    'cmdkey /list | Select-String ''Target:\s*(.+)$'' | ForEach-Object { $t = $_.Matches[0].Groups[1].Value.Trim(); if ($t -match ''apple|icloud'') { cmdkey /delete:$t | Out-Null } }'
+                } else { '' })
                 '$a = @{ FilePath = ' + (& $q $prog) + '; Wait = $true; PassThru = $true; WindowStyle = ''Hidden'' }'
                 $(if ($args2) { '$a.ArgumentList = ' + (& $q $args2) } else { '' })
                 'try { $r = Start-Process @a; $code = $r.ExitCode } catch { $code = -1 }'
