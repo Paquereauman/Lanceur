@@ -1,4 +1,4 @@
-# Barre de recherche posee dans la barre des taches Windows.
+﻿# Barre de recherche posee dans la barre des taches Windows.
 # Clique dedans (ou touche Windows seule, ou Ctrl+Alt+Espace), tape, Entree pour lancer.
 
 # ---- Reglages (en pixels "logiques", a 100 % de zoom) ----
