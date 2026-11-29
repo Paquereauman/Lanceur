@@ -812,6 +812,7 @@ $miDesinstaller = $itemMenu.Items.Add('Désinstaller', $null, {
     if ($i -lt 0 -or $i -ge $script:results.Count) { return }
     $app = $script:results[$i]; Reset-Bar
     $s = Start-Desinstallation $app
+    if ($s -and $s.Annule) { Show-Flash "Désinstallation de $($s.Nom) annulée"; return }
     if ($s) { [void]$script:desinstallations.Add($s); Show-Flash "Désinstallation de $($s.Nom)..."; $suiviDesinstall.Start() }
 })
 $script:desinstallations = New-Object Collections.ArrayList
@@ -819,20 +820,19 @@ $suiviDesinstall = New-Object Windows.Forms.Timer
 $suiviDesinstall.Interval = 1000
 $suiviDesinstall.Add_Tick({
     foreach ($s in @($script:desinstallations)) {
-        $fini = Test-DesinstallationFinie $s
-        $sorti = try { $s.Process -and $s.Process.HasExited } catch { $false }   # processus eleve (UAC) : pas toujours lisible
-        $duree = ((Get-Date) - $s.Debut).TotalSeconds
-        if ($fini) {
+        $etat = Get-EtatDesinstallation $s
+        if ($etat -eq 'encours' -and ((Get-Date) - $s.Debut).TotalMinutes -gt 15) { $etat = 'echec'; $s.Message = 'toujours pas finie après 15 minutes' }
+        if ($etat -eq 'ok') {
             $script:desinstallations.Remove($s)
             $n = Clear-Restes $s
-            Write-Journal "Desinstalle : $($s.Nom) ($n reste(s) a la corbeille)"
+            Write-Journal "Desinstalle : $($s.Nom) ($n reste(s) a la corbeille)$(if ($s.Message) { ' - ' + $s.Message })"
             Import-Apps; Start-PrechargementIcones
-            Show-Flash ([char]0x2713 + " $($s.Nom) désinstallé" + $(if ($n) { " · $n reste(s) à la corbeille" } else { '' }))
-        } elseif (($sorti -and $duree -gt 20) -or $duree -gt 900) {
-            # le desinstalleur s'est ferme sans rien enlever (UAC refuse, assistant annule), ou 15 min depassees
+            Show-Flash ([char]0x2713 + " $($s.Nom) désinstallé" + $(if ($n) { " · $n reste(s) à la corbeille" }) + $(if ($s.Message) { " · $($s.Message)" }))
+        } elseif ($etat -eq 'echec') {
+            # Echec : on le dit clairement (code MSI expliqué), rien n'est mis a la corbeille
             $script:desinstallations.Remove($s)
-            Write-Journal "Desinstallation non terminee : $($s.Nom)"
-            Show-Flash "Désinstallation de $($s.Nom) annulée"
+            Write-Journal "Echec de la desinstallation : $($s.Nom) - $($s.Message)"
+            [void][Windows.Forms.MessageBox]::Show("La désinstallation de « $($s.Nom) » n'a pas abouti ($($s.Message)).`n`nRien n'a été mis à la corbeille.", 'Désinstaller', 'OK', 'Warning')
         }
     }
     if (-not $script:desinstallations.Count) { $suiviDesinstall.Stop() }

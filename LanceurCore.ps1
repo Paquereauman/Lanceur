@@ -557,21 +557,70 @@ function Start-Desinstallation($app) {
         }
         'Programme' {
             $prog, $args2, $silencieux = Get-CommandeSilencieuse $d.Prog
-            $p = @{ FilePath = $prog; PassThru = $true }; if ($args2) { $p.ArgumentList = $args2 }
+            # Un petit script fait tout, en administrateur si le programme est installe pour tout le PC (une seule fenetre UAC) :
+            #   1. ferme les processus qui tournent depuis le dossier du programme (iCloud, Dropbox... bloquent sinon leur desinstallation)
+            #   2. lance la desinstallation silencieuse et attend la fin
+            #   3. ecrit le code de resultat dans un fichier que la barre lit (elle ne peut pas lire un processus administrateur)
+            $dossiers = @(@((Get-Emplacement $app), $d.Prog.Dossier) | Where-Object { $_ } | ForEach-Object {
+                $x = if (Test-Path -LiteralPath $_ -PathType Leaf) { Split-Path $_ } else { $_ }
+                $x.TrimEnd('\')
+            } | Where-Object { ($_ -split '\\').Count -ge 3 -and -not $_.StartsWith($env:WINDIR, [StringComparison]::OrdinalIgnoreCase) -and
+                               ([IO.Path]::GetFileName($_)).ToLower() -notin $dossiersProteges } | Select-Object -Unique)
+            $id = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+            $resultat = Join-Path $env:TEMP "lanceur-desinstall-$id.txt"
+            $script = Join-Path $env:TEMP "lanceur-desinstall-$id.ps1"
+            $q = { param($s) "'" + ($s -replace "'", "''") + "'" }
+            @(
+                '$ErrorActionPreference = ''SilentlyContinue'''
+                '$dossiers = @(' + (($dossiers | ForEach-Object { & $q $_ }) -join ', ') + ')'
+                'foreach ($p in Get-Process) { foreach ($d in $dossiers) { if ($p.Path -and $p.Path.StartsWith($d + ''\'', [StringComparison]::OrdinalIgnoreCase)) { Stop-Process -Id $p.Id -Force } } }'
+                'Start-Sleep -Milliseconds 800'
+                '$a = @{ FilePath = ' + (& $q $prog) + '; Wait = $true; PassThru = $true; WindowStyle = ''Hidden'' }'
+                $(if ($args2) { '$a.ArgumentList = ' + (& $q $args2) } else { '' })
+                'try { $r = Start-Process @a; $code = $r.ExitCode } catch { $code = -1 }'
+                'Set-Content -LiteralPath ' + (& $q $resultat) + ' -Value $code'
+            ) | Set-Content -LiteralPath $script -Encoding UTF8
+            $ps = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+            $p = @{ FilePath = $ps; ArgumentList = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`""; WindowStyle = 'Hidden'; PassThru = $true }
             if ($d.Prog.Machine) { $p.Verb = 'RunAs' }   # programme installe pour tout le PC : Windows demande l'autorisation (UAC)
-            try { $proc = Start-Process @p } catch { Write-JournalSiDispo "Desinstallation annulee ou impossible : $($_.Exception.Message)"; return }
-            return @{ Nom = $d.Nom; Genre = 'Programme'; Cle = $d.Prog.Cle; Process = $proc; App = $app; D = $d; Silencieux = $silencieux; Debut = Get-Date }
+            try { $proc = Start-Process @p } catch { Write-JournalSiDispo "Desinstallation annulee (UAC refuse ?) : $($_.Exception.Message)"; Remove-Item $script -ErrorAction SilentlyContinue; return @{ Nom = $d.Nom; Annule = $true } }
+            Write-JournalSiDispo "Commande : $prog $args2 (processus fermes dans : $($dossiers -join ' ; '))"
+            return @{ Nom = $d.Nom; Genre = 'Programme'; Cle = $d.Prog.Cle; Process = $proc; App = $app; D = $d; Silencieux = $silencieux; Debut = Get-Date; Resultat = $resultat; Script = $script }
         }
     }
 }
 
 # Desinstallation terminee ? (le programme a disparu du registre / le paquet du Store n'est plus la)
-function Test-DesinstallationFinie($s) {
+# Etat d'une desinstallation en cours : 'encours', 'ok' ou 'echec' (avec $s.Message)
+$messagesMsi = @{ 1602 = 'annulée'; 1603 = 'erreur pendant la désinstallation'; 1618 = 'une autre installation est en cours, réessaie après'
+                  1619 = 'paquet introuvable'; 1641 = 'le PC va redémarrer'; -1 = 'le désinstalleur n''a pas pu être lancé' }
+function Get-EtatDesinstallation($s) {
+    $sorti = try { $s.Process -and $s.Process.HasExited } catch { $false }
     switch ($s.Genre) {
-        'Programme' { return -not (Test-Path ("Registry::" + $s.Cle)) }
-        'Store'     { return $s.Process.HasExited -and -not (Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object PackageFamilyName -eq $s.Famille) }
-        'Scoop'     { return $s.Process.HasExited }
-        default     { return $true }
+        'Programme' {
+            $present = Test-Path ("Registry::" + $s.Cle)
+            if (-not $s.FinScript -and (Test-Path -LiteralPath $s.Resultat)) {
+                $s.Code = [int]("$(Get-Content -LiteralPath $s.Resultat -ErrorAction SilentlyContinue)".Trim())
+                $s.FinScript = Get-Date
+                Remove-Item -LiteralPath $s.Resultat, $s.Script -ErrorAction SilentlyContinue
+            }
+            if (-not $present) { if ($s.Code -eq 3010) { $s.Message = 'redémarrage nécessaire pour finir' }; return 'ok' }
+            if ($s.FinScript) {
+                if ($s.Code -eq 1605) { return 'ok' }   # deja desinstalle
+                if ($s.Code -ne 0 -and $s.Code -ne 3010) { $s.Message = $(if ($messagesMsi[$s.Code]) { "code $($s.Code) : $($messagesMsi[$s.Code])" } else { "code $($s.Code)" }); return 'echec' }
+                # Code 0 mais encore inscrit : certains desinstalleurs (NSIS) se relancent ailleurs et finissent apres. On attend 90 s.
+                if (((Get-Date) - $s.FinScript).TotalSeconds -gt 90) { $s.Message = 'le programme est toujours installé'; return 'echec' }
+            }
+            if (-not $s.FinScript -and $sorti -and ((Get-Date) - $s.Debut).TotalSeconds -gt 15) { $s.Message = 'arrêtée avant la fin'; return 'echec' }
+            return 'encours'
+        }
+        'Store' {
+            if (-not $sorti) { return 'encours' }
+            if (Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object PackageFamilyName -eq $s.Famille) { $s.Message = 'Windows a refusé (appli système ?)'; return 'echec' }
+            return 'ok'
+        }
+        'Scoop'   { if ($sorti) { return 'ok' } else { return 'encours' } }
+        default   { return 'ok' }
     }
 }
 # Apres la desinstallation : les restes a la corbeille. Renvoie leur nombre.
