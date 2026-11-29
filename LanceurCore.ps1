@@ -568,6 +568,9 @@ function Start-Desinstallation($app) {
                                ([IO.Path]::GetFileName($_)).ToLower() -notin $dossiersProteges } | Select-Object -Unique)
             $id = [Guid]::NewGuid().ToString('N').Substring(0, 8)
             $resultat = Join-Path $env:TEMP "lanceur-desinstall-$id.txt"
+            # MSI : journal detaille, pour expliquer un echec (le code 1603 seul ne dit pas quelle etape a rate)
+            $journalMsi = $null
+            if ($prog -match 'msiexec') { $journalMsi = Join-Path $env:TEMP "lanceur-msi-$id.log"; $args2 = "$args2 /l*v `"$journalMsi`"" }
             $script = Join-Path $env:TEMP "lanceur-desinstall-$id.ps1"
             $q = { param($s) "'" + ($s -replace "'", "''") + "'" }
             @(
@@ -585,7 +588,7 @@ function Start-Desinstallation($app) {
             if ($d.Prog.Machine) { $p.Verb = 'RunAs' }   # programme installe pour tout le PC : Windows demande l'autorisation (UAC)
             try { $proc = Start-Process @p } catch { Write-JournalSiDispo "Desinstallation annulee (UAC refuse ?) : $($_.Exception.Message)"; Remove-Item $script -ErrorAction SilentlyContinue; return @{ Nom = $d.Nom; Annule = $true } }
             Write-JournalSiDispo "Commande : $prog $args2 (processus fermes dans : $($dossiers -join ' ; '))"
-            return @{ Nom = $d.Nom; Genre = 'Programme'; Cle = $d.Prog.Cle; Process = $proc; App = $app; D = $d; Silencieux = $silencieux; Debut = Get-Date; Resultat = $resultat; Script = $script }
+            return @{ Nom = $d.Nom; Genre = 'Programme'; Cle = $d.Prog.Cle; Process = $proc; App = $app; D = $d; Silencieux = $silencieux; Debut = Get-Date; Resultat = $resultat; Script = $script; JournalMsi = $journalMsi }
         }
     }
 }
@@ -607,7 +610,19 @@ function Get-EtatDesinstallation($s) {
             if (-not $present) { if ($s.Code -eq 3010) { $s.Message = 'redémarrage nécessaire pour finir' }; return 'ok' }
             if ($s.FinScript) {
                 if ($s.Code -eq 1605) { return 'ok' }   # deja desinstalle
-                if ($s.Code -ne 0 -and $s.Code -ne 3010) { $s.Message = $(if ($messagesMsi[$s.Code]) { "code $($s.Code) : $($messagesMsi[$s.Code])" } else { "code $($s.Code)" }); return 'echec' }
+                if ($s.Code -ne 0 -and $s.Code -ne 3010) {
+                    $s.Message = $(if ($messagesMsi[$s.Code]) { "code $($s.Code) : $($messagesMsi[$s.Code])" } else { "code $($s.Code)" })
+                    # Journal MSI : l'action qui a echoue et le message d'erreur de l'installeur
+                    if ($s.JournalMsi -and (Test-Path -LiteralPath $s.JournalMsi)) {
+                        $l = [IO.File]::ReadAllLines($s.JournalMsi, [Text.Encoding]::Unicode)
+                        $err = @($l | Where-Object { $_ -match '^(MSI \(s\)|Error|Erreur).*?(Error|Erreur) \d{4}|^Error \d{4}|CustomAction .* returned actual error code' } | Select-Object -Last 2)
+                        $i = [Array]::FindIndex($l, [Predicate[string]]{ param($x) $x -match 'Return value 3' })
+                        if ($i -gt 0) { $err += $l[$i - 1] }
+                        if ($err) { $s.Message += "`n`n" + (($err | ForEach-Object { $_.Trim() -replace '\s+', ' ' } | Select-Object -Unique) -join "`n") }
+                        $s.Message += "`n`nJournal : $($s.JournalMsi)"
+                    }
+                    return 'echec'
+                }
                 # Code 0 mais encore inscrit : certains desinstalleurs (NSIS) se relancent ailleurs et finissent apres. On attend 90 s.
                 if (((Get-Date) - $s.FinScript).TotalSeconds -gt 90) { $s.Message = 'le programme est toujours installé'; return 'echec' }
             }
