@@ -798,6 +798,15 @@ $miEmplacement = $itemMenu.Items.Add("Ouvrir l'emplacement", $null, {
 })
 # Clic droit > Desinstaller : silencieux (sans l'assistant du programme), une seule confirmation (Non par defaut),
 # puis les restes a la corbeille. Suivi en arriere-plan : la barre reste utilisable.
+# Clic droit > Masquer : l'element ne sort plus dans la recherche (ses alias marchent toujours)
+[void]$itemMenu.Items.Add('Masquer', $null, {
+    $i = $list.SelectedIndex
+    if ($i -lt 0 -or $i -ge $script:results.Count) { return }
+    $app = $script:results[$i]; Reset-Bar
+    Add-Masque $app
+    Write-Journal "Masque : $($app.Name) [$($app.Id)]"
+    Show-Flash ([char]0x2713 + " $($app.Name) masqué")
+})
 $miDesinstaller = $itemMenu.Items.Add('Désinstaller', $null, {
     $i = $list.SelectedIndex
     if ($i -lt 0 -or $i -ge $script:results.Count) { return }
@@ -919,6 +928,19 @@ $hk.add_HotKey({
 $menu = New-Object Windows.Forms.ContextMenuStrip
 [void]$menu.Items.Add('Gerer les alias...', $null, { Reset-Bar; Show-AliasManager })
 [void]$menu.Items.Add('Ouvrir le dossier des raccourcis', $null, { Reset-Bar; Start-Process explorer.exe "`"$raccourcisDir`"" })
+# Elements masques : un clic en remet un dans la recherche (liste construite a l'ouverture du menu)
+$miMasques = New-Object Windows.Forms.ToolStripMenuItem('Éléments masqués')
+[void]$menu.Items.Add($miMasques)
+$menu.Add_Opening({
+    $miMasques.DropDownItems.Clear()
+    $m = Get-Masques
+    if (-not $m.Count) { $v = $miMasques.DropDownItems.Add('(aucun)'); $v.Enabled = $false; return }
+    foreach ($id in @($m.Keys)) {
+        $it = $miMasques.DropDownItems.Add("Remettre « $($m[$id]) »")
+        $it.Tag = $id
+        $it.Add_Click({ param($s) Remove-Masque $s.Tag; Write-Journal "Remis : $($s.Text)"; Show-Flash ([char]0x2713 + ' remis dans la recherche') })
+    }
+})
 [void]$menu.Items.Add('Actualiser la liste des apps', $null, { Import-Apps; $script:icons = @{}; $script:iconParChemin = @{}; $script:msiIcones = $null; Start-PrechargementIcones })
 [void]$menu.Items.Add('-')
 $miGauche = $menu.Items.Add('A gauche', $null, { Set-Cote 'Gauche' })
@@ -927,7 +949,7 @@ $menu.Add_Opening({ $miGauche.Checked = $script:cote -eq 'Gauche'; $miDroite.Che
 [void]$menu.Items.Add('-')
 [void]$menu.Items.Add('Quitter la barre', $null, { Write-Journal 'Quitter (menu)'; Set-Content $stopFlag '' -ErrorAction SilentlyContinue; $bar.Close() })
 $menuSombre = New-Object LanceurMenuSombre
-foreach ($m in @($menu, $itemMenu)) { $m.Renderer = $menuSombre; $m.Font = New-Object Drawing.Font('Segoe UI', 10) }
+foreach ($m in @($menu, $itemMenu, $miMasques.DropDown)) { $m.Renderer = $menuSombre; $m.Font = New-Object Drawing.Font('Segoe UI', 10) }
 $bar.ContextMenuStrip = $menu
 $box.ContextMenuStrip = $menu
 $pic.ContextMenuStrip = $menu

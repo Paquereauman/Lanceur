@@ -8,3 +8,6 @@ raccourcis/*
 
 # Sauvegarde locale des raccourcis du menu Demarrer
 sauvegarde-raccourcis/
+
+# Elements masques (personnels)
+masques.txt

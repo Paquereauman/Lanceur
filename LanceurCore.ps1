@@ -726,8 +726,28 @@ function Get-NomSite([string]$cible) {
     $nom
 }
 
+# ---- Elements masques (clic droit > Masquer) ----
+# masques.txt, a cote d'alias.txt : une ligne "identifiant|nom" par element masque. Un element masque ne sort plus
+# dans la recherche, mais ses alias marchent toujours. Clic droit sur la barre > Elements masques pour le remettre.
+$masquesFile = Join-Path $PSScriptRoot 'masques.txt'
+function Get-Masques {
+    $m = [ordered]@{}
+    if (Test-Path -LiteralPath $masquesFile) {
+        foreach ($l in [IO.File]::ReadAllLines($masquesFile, [Text.Encoding]::UTF8)) { if ($l -match '^([^|#][^|]*)\|(.*)$') { $m[$Matches[1]] = $Matches[2] } }
+    }
+    $m
+}
+function Save-Masques($m) {
+    $lignes = @('# Elements masques du lanceur (identifiant|nom). Clic droit sur la barre > Elements masques pour en remettre un.') +
+              @(foreach ($k in $m.Keys) { "$k|$($m[$k])" })
+    [IO.File]::WriteAllLines($masquesFile, [string[]]$lignes, (New-Object Text.UTF8Encoding($true)))
+}
+function Add-Masque($app) { $m = Get-Masques; $m[$app.Id] = $app.Name; Save-Masques $m; Update-Aliases }
+function Remove-Masque([string]$id) { $m = Get-Masques; $m.Remove($id); Save-Masques $m; Update-Aliases }
+
 # Applique alias.txt a la liste des applis deja chargee (sans relire le menu Demarrer ni le Panneau de configuration)
 function Update-Aliases {
+    $masques = Get-Masques
     $entrees = New-Object Collections.ArrayList
     $parNom = @{}
     foreach ($a in $script:baseApps) { $a.Aliases = @(); [void]$entrees.Add($a); if (-not $parNom.ContainsKey($a.Name)) { $parNom[$a.Name] = $a } }
@@ -750,7 +770,9 @@ function Update-Aliases {
     $keys = New-Object string[] $n; $al = New-Object string[] $n; $hits = New-Object int[] $n; $bonus = New-Object int[] $n; $grp = New-Object string[] $n
     for ($i = 0; $i -lt $n; $i++) {
         $a = $entrees[$i]; $a.Idx = $i
-        $keys[$i] = $a.Key; $al[$i] = $a.Aliases -join '|'; $hits[$i] = [int]$script:hist[$a.Id]; $bonus[$i] = [int]$typeBonus[$a.Type]; $grp[$i] = [string]$groupesJeux[$a.Type]
+        $keys[$i] = $a.Key; $al[$i] = $a.Aliases -join '|'; $hits[$i] = [int]$script:hist[$a.Id]; $bonus[$i] = [int]$typeBonus[$a.Type]
+        # Masque : groupe que personne ne tape, l'entree ne repond plus qu'a ses alias
+        $grp[$i] = if ($masques.Contains($a.Id)) { '#masque#' } else { [string]$groupesJeux[$a.Type] }
     }
     $script:apps = $entrees; $script:keys = $keys; $script:aliasArr = $al; $script:hits = $hits; $script:bonus = $bonus; $script:groups = $grp
     $script:aliasStamp = (Get-Item $aliasFile).LastWriteTime
