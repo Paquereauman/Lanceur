@@ -470,6 +470,36 @@ function Get-Desinstallable($app) {
     if ($p) { return @{ Genre = 'Programme'; Nom = $p.Nom; Prog = $p } }
 }
 
+# Blocages prevus par l'installeur MSI et leur option de contournement. Ex. iCloud refuse tant qu'un compte est connecte :
+#   ErrorSignedOut : ... AND USER_SIGNED_IN AND (NOT IGNORE_SIGNIN_ERR)  ->  on ajoute IGNORE_SIGNIN_ERR=1
+# Lu dans le paquet MSI en cache (lecture seule). Seulement les options dont le nom l'annonce (IGNORE, SKIP, FORCE...).
+function Get-ContournementsMsi([string]$code) {
+    $res = @()
+    try {
+        $inst = New-Object -ComObject WindowsInstaller.Installer
+        $msi = $inst.GetType().InvokeMember('ProductInfo', 'GetProperty', $null, $inst, [object[]]@($code, 'LocalPackage'))
+        if (-not $msi -or -not (Test-Path -LiteralPath $msi)) { return }
+        $db = $inst.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $inst, [object[]]@($msi, [int]0))
+        function Lire($sql) {
+            $v = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, [object[]]@($sql))
+            [void]$v.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $v, $null)
+            while ($r = $v.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $v, $null)) {
+                , @(1..2 | ForEach-Object { $r.GetType().InvokeMember('StringData', 'GetProperty', $null, $r, [object[]]@([int]$_)) })
+            }
+        }
+        # actions "erreur" (type 19 : affiche un message et arrete l'installeur)
+        $erreurs = @{}; foreach ($r in (Lire 'SELECT `Action`, `Type` FROM `CustomAction`')) { if (([int]$r[1] -band 0x3F) -eq 19) { $erreurs[$r[0]] = $true } }
+        foreach ($r in (Lire 'SELECT `Action`, `Condition` FROM `InstallExecuteSequence`')) {
+            if (-not $erreurs[$r[0]] -or $r[1] -notmatch 'REMOVE') { continue }
+            foreach ($m in [regex]::Matches($r[1], '\bNOT\s+\(?\s*([A-Za-z_][A-Za-z0-9_.]*)')) {
+                $prop = $m.Groups[1].Value
+                if ($prop -match '^[A-Z0-9_.]+$' -and $prop -match 'IGNORE|SKIP|FORCE|BYPASS|SUPPRESS') { $res += "$prop=1" }
+            }
+        }
+    } catch { Write-JournalSiDispo "Lecture du MSI $code impossible : $($_.Exception.Message)" }
+    $res | Select-Object -Unique
+}
+
 # Commande de desinstallation silencieuse d'un programme : @(programme, arguments, silencieuse?)
 function Get-CommandeSilencieuse($p) {
     if ($p.Silencieuse) {
@@ -478,9 +508,9 @@ function Get-CommandeSilencieuse($p) {
         if ([IO.Path]::GetFileName($c[0]) -match '^unins\d+\.exe$') { return @($c[0], '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', $true) }
         return @($c[0], $c[1], $true)
     }
-    if ($p.Msi) { return @('msiexec.exe', "/x $($p.Code) /qn /norestart", $true) }
+    if ($p.Msi) { return @('msiexec.exe', ("/x $($p.Code) /qn /norestart " + ((Get-ContournementsMsi $p.Code) -join ' ')).Trim(), $true) }
     $c = Split-Commande $p.Desinst
-    if ($c[0] -match 'msiexec' -and $c[1] -match '(\{[0-9A-Fa-f-]{36}\})') { return @('msiexec.exe', "/x $($Matches[1]) /qn /norestart", $true) }
+    if ($c[0] -match 'msiexec' -and $c[1] -match '(\{[0-9A-Fa-f-]{36}\})') { return @('msiexec.exe', ("/x $($Matches[1]) /qn /norestart " + ((Get-ContournementsMsi $Matches[1]) -join ' ')).Trim(), $true) }
     $fichier = [IO.Path]::GetFileName($c[0])
     if ($fichier -match '^unins\d+\.exe$') { return @($c[0], "$($c[1]) /VERYSILENT /SUPPRESSMSGBOXES /NORESTART".Trim(), $true) }   # Inno Setup
     if ($fichier -match '^(uninst|uninstall)[^\\]*\.exe$') { return @($c[0], "$($c[1]) /S".Trim(), $true) }                         # NSIS (le plus courant)
