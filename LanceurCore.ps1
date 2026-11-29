@@ -576,8 +576,14 @@ function Start-Desinstallation($app) {
             @(
                 '$ErrorActionPreference = ''SilentlyContinue'''
                 '$dossiers = @(' + (($dossiers | ForEach-Object { & $q $_ }) -join ', ') + ')'
-                'foreach ($p in Get-Process) { foreach ($d in $dossiers) { if ($p.Path -and $p.Path.StartsWith($d + ''\'', [StringComparison]::OrdinalIgnoreCase)) { Stop-Process -Id $p.Id -Force } } }'
-                'Start-Sleep -Milliseconds 800'
+                'function Test-Dans([string]$c) { if (-not $c) { return $false }; foreach ($d in $dossiers) { if ($c.TrimStart(''"'').StartsWith($d + ''\'', [StringComparison]::OrdinalIgnoreCase)) { return $true } }; $false }'
+                '# 1. services du programme (iCloud Services, Apple...) arretes'
+                'Get-CimInstance Win32_Service | Where-Object { $_.State -ne ''Stopped'' -and (Test-Dans $_.PathName) } | ForEach-Object { Stop-Service -Name $_.Name -Force }'
+                '# 2. ses programmes fermes'
+                'Get-Process | Where-Object { Test-Dans $_.Path } | Stop-Process -Force'
+                '# 3. les programmes qui ont charge ses fichiers (Explorateur pour iCloud Drive, Outlook pour son complement...)'
+                'foreach ($p in Get-Process) { try { if (@($p.Modules | Where-Object { Test-Dans $_.FileName }).Count) { Stop-Process -Id $p.Id -Force } } catch { } }'
+                'Start-Sleep -Milliseconds 1500'
                 '$a = @{ FilePath = ' + (& $q $prog) + '; Wait = $true; PassThru = $true; WindowStyle = ''Hidden'' }'
                 $(if ($args2) { '$a.ArgumentList = ' + (& $q $args2) } else { '' })
                 'try { $r = Start-Process @a; $code = $r.ExitCode } catch { $code = -1 }'

@@ -821,6 +821,8 @@ $suiviDesinstall.Interval = 1000
 $suiviDesinstall.Add_Tick({
     foreach ($s in @($script:desinstallations)) {
         $etat = Get-EtatDesinstallation $s
+        # L'Explorateur a pu etre ferme pour liberer les fichiers du programme : on le relance (barre des taches, bureau)
+        if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe; Write-Journal 'Explorateur relance' }
         if ($etat -eq 'encours' -and ((Get-Date) - $s.Debut).TotalMinutes -gt 15) { $etat = 'echec'; $s.Message = 'toujours pas finie après 15 minutes' }
         if ($etat -eq 'ok') {
             $script:desinstallations.Remove($s)
