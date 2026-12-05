@@ -203,6 +203,19 @@ public class LanceurNative : NativeWindow {
         if (moveProc == null) moveProc = OnMove;
         moveHook = SetWinEventHook(0x800B, 0x800B, IntPtr.Zero, moveProc, pid, 0, 0);   // EVENT_OBJECT_LOCATIONCHANGE, hors contexte
     }
+    // Changement de fenetre au premier plan (et fenetre agrandie/restauree) : la barre se recale tout de suite,
+    // ce qui permet une minuterie de secours lente au lieu d'un reveil toutes les 500 ms
+    static WinEventProc fgProc; static IntPtr fgHook, fgHook2;
+    public static Action Changement;
+    static void OnFg(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time) {
+        if (idObject != 0) return; var a = Changement; if (a != null) a();
+    }
+    public static void SurveillerPremierPlan() {
+        if (fgHook != IntPtr.Zero) return;
+        fgProc = OnFg;
+        fgHook = SetWinEventHook(0x0003, 0x0003, IntPtr.Zero, fgProc, 0, 0, 0);    // EVENT_SYSTEM_FOREGROUND
+        fgHook2 = SetWinEventHook(0x0016, 0x0017, IntPtr.Zero, fgProc, 0, 0, 0);   // EVENT_SYSTEM_MINIMIZESTART/END
+    }
     public static bool StartButton(bool visible, int reserve) {
         lastVisible = visible; lastReserve = reserve;
         IntPtr t = FindWindow("Shell_TrayWnd", null); if (t == IntPtr.Zero) return false;
@@ -355,6 +368,12 @@ Write-Journal "Demarrage (PID $PID)"
 
 $importDiffere = $true   # la liste des applis se charge une fois la barre a l'ecran (voir la fin du fichier)
 . (Join-Path $PSScriptRoot 'LanceurCore.ps1')
+
+# Caches disque : la liste des applis et les icones deja extraites (demarrage instantane)
+$cacheDossier = Join-Path $env:APPDATA 'Lanceur\cache'
+$cacheListe = Join-Path $cacheDossier 'apps.xml'
+$cacheIcones = Join-Path $cacheDossier 'icones'
+[void](New-Item -ItemType Directory -Force -Path $cacheIcones -ErrorAction SilentlyContinue)
 
 $g = [Drawing.Graphics]::FromHwnd([IntPtr]::Zero); $scale = $g.DpiX / 96; $g.Dispose()
 
@@ -509,6 +528,11 @@ function Get-AppIcon($a) {
         if ($f) { $img = Read-Favicon $f; if ($img) { $script:icons[$a.Id] = $img; return $img } }
         elseif (-not $script:faviconEchecs[$hote] -and -not $script:faviconTaches.ContainsKey($hote)) { $script:faviconUrl[$hote] = Get-SiteUrl $a; Start-Favicon $hote }
     }
+    # Icone deja extraite lors d'un lancement precedent : lue sur le disque (~1 ms au lieu de ~25)
+    $cf = Get-IconeCacheFichier $a
+    if (Test-Path -LiteralPath $cf) {
+        try { $img = [Drawing.Image]::FromStream((New-Object IO.MemoryStream(, [IO.File]::ReadAllBytes($cf)))); $script:icons[$a.Id] = $img; return $img } catch {}
+    }
     $path = $null
     if ($a.IconPath) { $path = $a.IconPath }   # Panneau de configuration / Parametres
     elseif ($a.Target) {
@@ -534,8 +558,15 @@ function Get-AppIcon($a) {
         if ($path) { $script:iconParChemin[$path] = $img }
     }
     $script:icons[$a.Id] = $img
+    if ($img) { try { $img.Save($cf, [Drawing.Imaging.ImageFormat]::Png) } catch {} }
     $img
 }
+function Get-IconeCacheFichier($a) {
+    $sha = [Security.Cryptography.SHA1]::Create()
+    $h = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes("$($a.Id)|$($a.Target)|$($a.IconPath)|$iconPx"))[0..9] | ForEach-Object { '{0:x2}' -f $_ })
+    Join-Path $cacheIcones "$h.png"
+}
+function Clear-IconesCache { Get-ChildItem -LiteralPath $cacheIcones -Filter *.png -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue }
 
 # Une icone coute ~25 ms la premiere fois : on les precharge toutes en fond (les plus utilisees d'abord),
 # deux par tick et jamais pendant la frappe, pour que les suggestions s'affichent toujours instantanement.
@@ -815,6 +846,47 @@ $miDesinstaller = $itemMenu.Items.Add('Désinstaller', $null, {
     if ($s -and $s.Annule) { Show-Flash "Désinstallation de $($s.Nom) annulée"; return }
     if ($s) { [void]$script:desinstallations.Add($s); Show-Flash "Désinstallation de $($s.Nom)..."; $suiviDesinstall.Start() }
 })
+# Rechargement de la liste sans geler la barre : Get-StartApps (la partie lente) tourne dans un autre thread,
+# la suite (rapide) se fait ici une fois la liste recue. $ApresImport : a faire ensuite (vider les caches d'icones...)
+$script:importFond = $null
+$importMinuterie = New-Object Windows.Forms.Timer
+$importMinuterie.Interval = 100
+$importMinuterie.Add_Tick({
+    $j = $script:importFond
+    if (-not $j -or -not $j.H.IsCompleted) { return }
+    $importMinuterie.Stop(); $script:importFond = $null
+    try { $liste = @($j.PS.EndInvoke($j.H)) } catch { $liste = $null; Write-Journal "Menu Demarrer illisible en arriere-plan : $($_.Exception.Message)" }
+    $j.PS.Dispose(); $j.RS.Dispose()
+    $r = if ($liste) { $liste[-1] } else { $null }
+    if ($r -and $r.Base) {
+        # Seule etape sur le fil de la barre : reprendre la liste (~40 ms avec les alias)
+        $script:baseApps = @($r.Base); $script:jeuxStamp = $r.Jeux; $script:disqueStamp = $r.Disque
+        $script:raccourcisStamp = $r.Racc; $script:menuStamp = $r.Menu; $script:appsLoadedAt = Get-Date
+        Update-Aliases
+    } else { Import-Apps }   # secours : chargement classique
+    if ($j.Apres) { & $j.Apres }
+    Start-PrechargementIcones
+    if ($box.Focused -and $box.Text) { Show-Results }
+})
+function Start-ImportFond([scriptblock]$ApresImport) {
+    if ($script:importFond) { return }   # deja en cours
+    # Tout le rechargement (menu Demarrer, Panneau de configuration, jeux, disques) dans un thread a part,
+    # qui ecrit aussi le cache disque lu au prochain demarrage
+    $rs = [RunspaceFactory]::CreateRunspace(); $rs.ApartmentState = 'STA'; $rs.Open()
+    $ps = [PowerShell]::Create(); $ps.Runspace = $rs
+    [void]$ps.AddScript({
+        param($core, $cacheListe)
+        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+        $importDiffere = $true; $script:sansShell = $true
+        . $core
+        Import-Apps
+        try { $script:baseApps | Export-Clixml -LiteralPath $cacheListe -Depth 2 } catch {}
+        [pscustomobject]@{ Base = $script:baseApps; Jeux = $script:jeuxStamp; Disque = $script:disqueStamp; Racc = $script:raccourcisStamp; Menu = $script:menuStamp }
+    }.ToString()).AddArgument((Join-Path $PSScriptRoot 'LanceurCore.ps1')).AddArgument($cacheListe)
+    $script:importFond = @{ PS = $ps; RS = $rs; H = $ps.BeginInvoke(); Apres = $ApresImport }
+    $importMinuterie.Start()
+}
+
 $script:desinstallations = New-Object Collections.ArrayList
 $suiviDesinstall = New-Object Windows.Forms.Timer
 $suiviDesinstall.Interval = 1000
@@ -828,7 +900,7 @@ $suiviDesinstall.Add_Tick({
             $script:desinstallations.Remove($s)
             $n = Clear-Restes $s
             Write-Journal "Desinstalle : $($s.Nom) ($n reste(s) a la corbeille)$(if ($s.Message) { ' - ' + $s.Message })"
-            Import-Apps; Start-PrechargementIcones
+            Start-ImportFond
             Show-Flash ([char]0x2713 + " $($s.Nom) désinstallé" + $(if ($n) { " · $n reste(s) à la corbeille" }) + $(if ($s.Message) { " · $($s.Message)" }))
         } elseif ($etat -eq 'echec') {
             # Echec : on le dit clairement (code MSI expliqué), rien n'est mis a la corbeille
@@ -848,7 +920,7 @@ $itemMenu.Add_Opening({
 $list.ContextMenuStrip = $itemMenu
 $list.Add_MouseDown({ if ($_.Button -eq 'Right') { $i = $list.IndexFromPoint($_.Location); if ($i -ge 0) { $list.SelectedIndex = $i } } })
 
-$box.Add_GotFocus({ $n = $script:apps.Count; Update-AppsIfStale; if ($script:apps.Count -ne $n) { Start-PrechargementIcones }; if ($box.Text) { Show-Results } })
+$box.Add_GotFocus({ $n = $script:apps.Count; Update-AppsIfStale { Start-ImportFond }; if ($script:apps.Count -ne $n) { Start-PrechargementIcones }; if ($box.Text) { Show-Results } })
 $box.Add_TextChanged({ if ($box.Text) { Show-Results } else { $pop.Hide(); $pic.Image = $script:loupe } })
 $box.Add_KeyDown({
     param($s, $e)
@@ -889,11 +961,12 @@ $bar.Add_Deactivate({
 })
 
 # Rester au-dessus de la barre des taches, et bien place
+# Fait a chaque changement de fenetre au premier plan (crochet WinEvent), et toutes les 2 s par securite
 $timer = New-Object Windows.Forms.Timer
-$timer.Interval = 500
+$timer.Interval = 2000
 $script:cachee = $false
 $script:fenAvant = [IntPtr]::Zero
-$timer.Add_Tick({
+$syncBarre = {
     $f = [LanceurNative]::OtherForeground(); if ($f -ne [IntPtr]::Zero) { $script:fenAvant = $f }
     # Plein ecran (film, jeu...) : la barre des taches s'efface, la barre de recherche aussi
     if ([LanceurNative]::FullscreenApp()) {
@@ -907,13 +980,16 @@ $timer.Add_Tick({
     [LanceurNative]::AttachToTaskbar($bar.Handle)   # refait si l'Explorateur a redemarre
     [LanceurNative]::KeepOnTop($bar.Handle)
     Update-BoutonDemarrer   # refait si l'Explorateur a remis le bouton ou reorganise la barre des taches
-})
+}
+$timer.Add_Tick($syncBarre)
 $timer.Start()
+[LanceurNative]::Changement = [Action]{ try { & $syncBarre } catch { Write-Journal "Recalage : $($_.Exception.Message)" } }
+[LanceurNative]::SurveillerPremierPlan()
 
 # Rafraichir la liste des apps toutes les 30 min, seulement quand on n'est pas en train de taper
 $refresh = New-Object Windows.Forms.Timer
 $refresh.Interval = 30 * 60 * 1000
-$refresh.Add_Tick({ if (-not $box.Focused) { Import-Apps; $script:msiIcones = $null; Start-PrechargementIcones } })   # cache d'icones garde : seules les nouvelles sont chargees
+$refresh.Add_Tick({ if (-not $box.Focused) { Start-ImportFond { $script:msiIcones = $null } } })   # cache d'icones garde : seules les nouvelles sont chargees
 $refresh.Start()
 
 # Raccourci global Ctrl+Alt+Espace, et touche Windows seule (si activee en haut du fichier)
@@ -943,7 +1019,7 @@ $menu.Add_Opening({
         $it.Add_Click({ param($s) Remove-Masque $s.Tag; Write-Journal "Remis : $($s.Text)"; Show-Flash ([char]0x2713 + ' remis dans la recherche') })
     }
 })
-[void]$menu.Items.Add('Actualiser la liste des apps', $null, { Import-Apps; $script:icons = @{}; $script:iconParChemin = @{}; $script:msiIcones = $null; Start-PrechargementIcones })
+[void]$menu.Items.Add('Actualiser la liste des apps', $null, { Clear-IconesCache; Start-ImportFond { $script:icons = @{}; $script:iconParChemin = @{}; $script:msiIcones = $null } })
 [void]$menu.Items.Add('-')
 $miGauche = $menu.Items.Add('A gauche', $null, { Set-Cote 'Gauche' })
 $miDroite = $menu.Items.Add('A droite', $null, { Set-Cote 'Droite' })
@@ -965,7 +1041,13 @@ $premierChargement = New-Object Windows.Forms.Timer
 $premierChargement.Interval = 1
 $premierChargement.Add_Tick({
     $premierChargement.Stop()
-    Import-Apps
+    # Liste du dernier lancement tout de suite (cache disque), puis rechargement complet en arriere-plan
+    $depuisCache = $false
+    if (Test-Path -LiteralPath $cacheListe) {
+        try { $script:baseApps = @(Import-Clixml -LiteralPath $cacheListe); Update-Aliases; $depuisCache = $script:baseApps.Count -gt 0 }
+        catch { Write-Journal "Cache de la liste illisible : $($_.Exception.Message)" }
+    }
+    if ($depuisCache) { Start-ImportFond } else { Import-Apps; Start-ImportFond }
     Start-PrechargementIcones
     Write-Journal ("Prete : liste des applis chargee {0} ms apres le lancement" -f $chronoDemarrage.ElapsedMilliseconds)
 })

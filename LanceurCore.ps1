@@ -697,7 +697,9 @@ function Test-Lancable([string]$texte) {
     [bool](Get-Command $p -CommandType Application -ErrorAction SilentlyContinue)
 }
 
-function Import-Apps {
+function Import-Apps([object[]]$StartApps) {
+    # $StartApps : liste du menu Demarrer deja lue en arriere-plan par la barre (Get-StartApps coute ~350 ms)
+    if ($null -eq $StartApps) { $StartApps = @(Get-StartApps) }
     # Raccourcis perso : nom = nom du fichier sans extension ("Compta.lnk" -> "Compta")
     # Dans un sous-dossier ("raccourcis\Brave\Banque.url") : etiquette = nom du sous-dossier, qui fait partie de la recherche
     $racc = @(foreach ($f in Get-Raccourcis) {
@@ -710,7 +712,7 @@ function Import-Apps {
     # Un raccourci qui porte le nom d'une appli la remplace (ex. "Google Calendar.lnk" qui ouvre directement Tasks) :
     # il s'affiche comme l'appli et en reprend le nombre de lancements
     $propres = @{}; foreach ($r in $racc) { $propres[(ConvertTo-Key $r.Name)] = $r }
-    $entrees = @(Get-StartApps | Where-Object { $_.Name -and $_.AppID } | Sort-Object Name -Unique | ForEach-Object {
+    $entrees = @($StartApps | Where-Object { $_.Name -and $_.AppID } | Sort-Object Name -Unique | ForEach-Object {
         $mien = $propres[(ConvertTo-Key $_.Name)]
         if ($mien) {
             $mien.Type = 'Appli'; $mien.Key = ConvertTo-Key $mien.Name
@@ -741,7 +743,9 @@ function Import-Apps {
                 if (-not $it.Name -or $pris[$k]) { continue }   # pas de doublon avec une appli du menu Demarrer
                 $pris[$k] = $true
                 $icon = if ($src[1] -eq 'Panneau de config.') { $it.Path } else { $iconePanneau }
-                $entrees += New-Entree $it.Name $it.Path $src[1] $null $icon $it
+                $e = New-Entree $it.Name $it.Path $src[1] $null $icon $(if ($script:sansShell) { $null } else { $it })
+                $e | Add-Member NoteProperty Source $src[0]   # pour retrouver l'element au lancement (liste chargee en arriere-plan ou depuis le cache)
+                $entrees += $e
             }
         }
     } catch { Write-JournalSiDispo "Panneau de configuration illisible : $($_.Exception.Message)" }
@@ -892,8 +896,10 @@ function Get-MenuDemarrerStamp {
 
 # Recharge seulement si alias.txt, le dossier raccourcis ou le menu Demarrer a change
 # (la liste complete, applis du Store comprises, est aussi rafraichie toutes les 30 min par la barre)
-function Update-AppsIfStale {
-    if ((Get-RaccourcisStamp) -ne $script:raccourcisStamp -or (Get-MenuDemarrerStamp) -ne $script:menuStamp -or (Get-JeuxStamp) -ne $script:jeuxStamp) { Import-Apps }
+function Test-AppsPerimees { (Get-RaccourcisStamp) -ne $script:raccourcisStamp -or (Get-MenuDemarrerStamp) -ne $script:menuStamp -or (Get-JeuxStamp) -ne $script:jeuxStamp }
+# $Recharger : ce qui fait le rechargement complet (la barre le fait en arriere-plan)
+function Update-AppsIfStale([scriptblock]$Recharger = { Import-Apps }) {
+    if (Test-AppsPerimees) { & $Recharger }
     elseif ((Get-Item $aliasFile).LastWriteTime -ne $script:aliasStamp) { Update-Aliases }   # alias seuls : instantane
     elseif ((Get-DisqueStamp) -ne $script:disqueStamp) { Update-Disques }                     # cle USB branchee ou retiree
 }
@@ -934,6 +940,11 @@ function Invoke-Launch($app, [string]$text) {
             Write-JournalSiDispo "Lancement : $($app.Name) [$($app.Type) $($app.Id)]"
             if ($app.Type -eq 'Action') { & $actions[$app.Id].Faire }                              # action integree
             elseif ($app.Shell) { $app.Shell.InvokeVerb() }                                              # Panneau de configuration
+            elseif ($app.Source) {                                                                        # idem, element a retrouver
+                $ns = (New-Object -ComObject Shell.Application).Namespace($app.Source)
+                $it = if ($ns) { foreach ($x in $ns.Items()) { if ($x.Path -eq $app.Id) { $x; break } } }
+                if ($it) { $it.InvokeVerb() } else { Start-Process explorer.exe $app.Id }
+            }
             elseif ($app.Type -eq 'Parametres') { [void][Diagnostics.Process]::Start($app.Target) }   # page ms-settings:
             elseif ($app.Target) { Start-Cible $app.Target }
             else { Start-Process explorer.exe "shell:AppsFolder\$($app.Id)" }
