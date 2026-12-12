@@ -67,7 +67,7 @@ PowerShell 5.1 that ships with Windows. The interface is in French.
 - Works with the taskbar at the top or bottom of the screen, on the **right** (next to the clock) or the
   **left** (in place of the Start button): right-click the bar → *A gauche* / *A droite*.
 - Can hide the taskbar's Start button (`$MasquerDemarrer`); the Start menu still opens with **Ctrl+Esc**.
-  Only works with a classic taskbar (e.g. ExplorerPatcher); on the stock Windows 11 taskbar it does nothing.
+  Only works with a classic taskbar; on the stock Windows 11 taskbar use Windhawk instead (see below).
 - Icons are preloaded in the background, so suggestions always appear instantly.
 - Stays on top of the taskbar (even when the Start menu opens) and repositions itself when the
   taskbar or screen changes.
@@ -94,6 +94,30 @@ If you quit the bar from its menu, it stays closed until the next reboot, or unt
 
 **Moved the folder?** Double-click `Demarrer la barre.bat` in its new location: it notices the task points
 to the old folder and re-registers it.
+
+### Windows 11: bar on the left (Windhawk)
+
+On the stock Windows 11 taskbar, no outside program can move the app icons or hide the Start button, so with
+the bar on the **left** it would cover them. [Windhawk](https://windhawk.net) fixes this with one mod, without
+replacing the taskbar (unlike ExplorerPatcher):
+
+1. Install Windhawk: `winget install --id RamenSoftware.Windhawk -e` (or from windhawk.net).
+2. In Windhawk → *Explore*, install **Windows 11 Taskbar Styler**.
+3. In the mod's *Settings*, add two control styles:
+
+   | Target | Styles |
+   |---|---|
+   | `Taskbar.ExperienceToggleButton#LaunchListButton[AutomationProperties.AutomationId=StartButton]` | `Visibility=Collapsed` |
+   | `Taskbar.TaskbarFrame#TaskbarFrame > Grid#RootGrid` | `Padding=212,0,0,0` and `Background=#FF1C1C1C` |
+
+   The first hides the Start button; the second shifts the app icons right by the bar's width (212 logical
+   px for the default width; adjust if you change `$Largeur`) and keeps the taskbar background solid
+   (use your taskbar colour, `#FF1C1C1C` is the dark theme).
+4. Settings → Personalisation → Taskbar → Taskbar behaviours → **Alignment: Left**.
+5. Right-click the bar → *A gauche*.
+
+The bar then sits at the far left and running apps line up to its right. Start still opens with **Ctrl+Esc**.
+To undo, disable the mod in Windhawk.
 
 ## Usage
 
